@@ -51,12 +51,53 @@ root = Path(os.environ['FAKE_ROOT'])
 if os.environ.get('FAKE_COPYQ_FAIL'):
     sys.exit(1)
 log = root / 'copyq.jsonl'
+clip_path = root / 'clipboard.json'
 args = sys.argv[1:]
+script = args[1] if len(args) > 1 else ''
 stdin_text = sys.stdin.buffer.read().decode()
+prev_calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 with log.open('a') as output:
     output.write(json.dumps({'args': args, 'stdin': stdin_text}) + '\n')
-if os.environ.get('FAKE_MODIFIER_AFTER_COPY') and 'transient' in ' '.join(args):
-    Path(os.environ['WAYLAND_MODIFIER_STATE_FILE']).write_text('META=0\nSHIFT=0\nCTRL=1\nALT=0\n')
+
+def read_clip():
+    if clip_path.exists():
+        return json.loads(clip_path.read_text())
+    return {'types': [], 'text': '', 'restored': False}
+
+def write_clip(data):
+    clip_path.write_text(json.dumps(data))
+
+if 'application/x-assistant-dictation-transient' in script and 'getItem(0)' not in script:
+    publish_num = 1 + sum(
+        'application/x-assistant-dictation-transient' in c['args'][1] and 'getItem(0)' not in c['args'][1]
+        for c in prev_calls
+    )
+    if os.environ.get('FAKE_MODIFIER_AFTER_COPY'):
+        Path(os.environ['WAYLAND_MODIFIER_STATE_FILE']).write_text('META=0\nSHIFT=0\nCTRL=1\nALT=0\n')
+    if os.environ.get('FAKE_COPYQ_STUCK_IMAGE'):
+        write_clip({'types': ['image/png'], 'text': '', 'pending_polls': 0, 'restored': False})
+    elif os.environ.get('FAKE_COPYQ_RACE_FIRST') and publish_num == 1:
+        write_clip({'types': ['image/png'], 'text': '', 'pending_polls': 0, 'restored': False})
+    else:
+        delay_polls = int(os.environ.get('FAKE_COPYQ_DELAY_POLLS', '0'))
+        write_clip({
+            'types': ['image/png'] if delay_polls > 0 else [
+                'text/plain;charset=utf-8', 'text/plain', 'UTF8_STRING',
+                'application/x-assistant-dictation-transient',
+            ],
+            'ready_types': [
+                'text/plain;charset=utf-8', 'text/plain', 'UTF8_STRING',
+                'application/x-assistant-dictation-transient',
+            ],
+            'text': stdin_text,
+            'pending_polls': delay_polls,
+            'restored': False,
+        })
+elif 'getItem(0)' in script:
+    cur = read_clip()
+    if 'hasClipboardFormat' in script and 'application/x-assistant-dictation-transient' not in cur.get('types', []):
+        sys.exit(0)
+    write_clip({'types': ['image/png'], 'text': '', 'pending_polls': 0, 'restored': True})
 """
 
 FAKE_KDOTOOL = r"""
@@ -76,20 +117,60 @@ root = Path(os.environ['FAKE_ROOT'])
 if os.environ.get('FAKE_WL_COPY_FAIL'):
     sys.exit(1)
 log = root / 'wl_copy.jsonl'
+clip_path = root / 'clipboard.json'
 args = sys.argv[1:]
 stdin_text = None if '--clear' in args else sys.stdin.buffer.read().decode()
 with log.open('a') as output:
     output.write(json.dumps({'args': args, 'stdin': stdin_text}) + '\n')
+if '--clear' in args:
+    clip_path.write_text(json.dumps({'types': [], 'text': '', 'pending_polls': 0}))
+else:
+    clip_path.write_text(json.dumps({'types': ['text/plain'], 'text': stdin_text, 'pending_polls': 0}))
 """
 
 FAKE_WL_PASTE = r"""
+import json
 import os
 import sys
+from pathlib import Path
 
-saved = os.environ.get('FAKE_WL_PASTE_TEXT')
-if saved is None:
+root = Path(os.environ['FAKE_ROOT'])
+clip_path = root / 'clipboard.json'
+args = sys.argv[1:]
+
+if clip_path.exists():
+    clip = json.loads(clip_path.read_text())
+else:
+    saved = os.environ.get('FAKE_WL_PASTE_TEXT')
+    if saved is not None:
+        clip = {'types': ['text/plain'], 'text': saved, 'pending_polls': 0}
+    else:
+        clip = {'types': [], 'text': '', 'pending_polls': 0}
+
+if '--list-types' in args:
+    if os.environ.get('FAKE_MODIFIER_DURING_POLL'):
+        Path(os.environ['WAYLAND_MODIFIER_STATE_FILE']).write_text('META=0\nSHIFT=0\nCTRL=1\nALT=0\n')
+    pending = clip.get('pending_polls', 0)
+    if pending > 0:
+        clip['pending_polls'] = pending - 1
+        if clip['pending_polls'] == 0 and clip.get('ready_types'):
+            clip['types'] = clip['ready_types']
+        clip_path.write_text(json.dumps(clip))
+    if not clip.get('types'):
+        sys.exit(1)
+    sys.stdout.write('\n'.join(clip['types']) + '\n')
+    sys.exit(0)
+
+if not clip.get('types'):
     sys.exit(1)
-sys.stdout.write(saved)
+req_type = None
+if '--type' in args:
+    idx = args.index('--type')
+    if idx + 1 < len(args):
+        req_type = args[idx + 1]
+if req_type and req_type not in clip.get('types', []):
+    sys.exit(1)
+sys.stdout.write(clip.get('text', ''))
 """
 
 
@@ -117,12 +198,19 @@ class WaylandPasteHelperTests(unittest.TestCase):
             "FAKE_ROOT": str(self.root),
             "ASSISTANT_PASTE_SETTLE_S": "0",
             "ASSISTANT_PASTE_RESTORE_DELAY_S": "0",
+            "ASSISTANT_PASTE_READY_TIMEOUT_MS": "250",
+            "ASSISTANT_PASTE_READY_RETRY_MS": "80",
+            "ASSISTANT_PASTE_READY_POLL_S": "0.01",
         }
         for name in (
             "ASSISTANT_INSERT_MODE",
             "FAKE_MODIFIER_AFTER_RELEASE",
             "FAKE_MODIFIER_AFTER_COPY",
+            "FAKE_MODIFIER_DURING_POLL",
             "FAKE_COPYQ_FAIL",
+            "FAKE_COPYQ_STUCK_IMAGE",
+            "FAKE_COPYQ_RACE_FIRST",
+            "FAKE_COPYQ_DELAY_POLLS",
             "FAKE_WL_COPY_FAIL",
             "FAKE_WL_PASTE_TEXT",
             "FAKE_ACTIVE_CLASS",
@@ -230,6 +318,78 @@ class WaylandPasteHelperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         typed = [c["text"] for c in self.commands() if c["args"][0] == "type"]
         self.assertEqual("".join(typed), "Fallback text")
+
+    def test_waits_for_delayed_copyq_provider_before_sending_ctrl_v(self):
+        self.env["FAKE_COPYQ_DELAY_POLLS"] = "3"
+        result = self.run_helper("Delayed transient text")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        keys = [c["args"] for c in self.commands() if c["args"][0] == "key"]
+        self.assertIn(["key", "--key-delay", "0", "29:1", "47:1", "47:0", "29:0"], keys)
+        clip = json.loads((self.root / "clipboard.json").read_text())
+        self.assertTrue(clip["restored"])
+        self.assertEqual(clip["types"], ["image/png"])
+
+    def test_retries_copyq_publish_when_first_offer_is_overwritten_by_stale_image(self):
+        self.env["FAKE_COPYQ_RACE_FIRST"] = "1"
+        result = self.run_helper("Retried dictation text")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.copyq_calls()
+        publish_calls = [
+            c for c in calls
+            if "application/x-assistant-dictation-transient" in c["args"][1] and "getItem(0)" not in c["args"][1]
+        ]
+        self.assertEqual(len(publish_calls), 2)
+        keys = [c["args"] for c in self.commands() if c["args"][0] == "key"]
+        self.assertIn(["key", "--key-delay", "0", "29:1", "47:1", "47:0", "29:0"], keys)
+
+    def test_refuses_ctrl_v_and_falls_back_to_typing_when_clipboard_stays_image(self):
+        self.env["FAKE_COPYQ_STUCK_IMAGE"] = "1"
+        result = self.run_helper("Never paste stale image")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        keys = [c["args"] for c in self.commands() if c["args"][0] == "key"]
+        self.assertNotIn(["key", "--key-delay", "0", "29:1", "47:1", "47:0", "29:0"], keys)
+        self.assertEqual(self.wl_copy_calls(), [], "must not clobber clipboard image via wl-copy")
+        typed = [c["text"] for c in self.commands() if c["args"][0] == "type"]
+        self.assertEqual("".join(typed), "Never paste stale image")
+        self.assertIn("not verified after CopyQ publish", result.stderr)
+
+    def test_modifier_pressed_while_waiting_for_clipboard_aborts_without_pasting(self):
+        self.env["FAKE_COPYQ_DELAY_POLLS"] = "5"
+        self.env["FAKE_MODIFIER_DURING_POLL"] = "1"
+        result = self.run_helper("Abort on modifier")
+        self.assertEqual(result.returncode, 5, result.stderr)
+        keys = [c["args"] for c in self.commands() if c["args"][0] == "key"]
+        self.assertNotIn(["key", "--key-delay", "0", "29:1", "47:1", "47:0", "29:0"], keys)
+
+    def test_restore_preserves_new_user_copy_made_during_paste_window(self):
+        self.env["ASSISTANT_PASTE_RESTORE_DELAY_S"] = "0.15"
+        proc = subprocess.Popen(
+            ["bash", str(HELPER)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.env,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write("Transient dictation")
+        proc.stdin.close()
+        # Wait until Ctrl+V has been sent, then simulate the user copying new text
+        # before the restore delay expires.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            keys = [c["args"] for c in self.commands() if c["args"][0] == "key"]
+            if ["key", "--key-delay", "0", "29:1", "47:1", "47:0", "29:0"] in keys:
+                (self.root / "clipboard.json").write_text(
+                    json.dumps({"types": ["text/plain"], "text": "fresh manual copy", "restored": False})
+                )
+                break
+            time.sleep(0.01)
+        _, stderr = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0, stderr)
+        clip = json.loads((self.root / "clipboard.json").read_text())
+        self.assertFalse(clip["restored"])
+        self.assertEqual(clip["text"], "fresh manual copy")
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "Linux flock required")

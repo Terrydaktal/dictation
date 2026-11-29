@@ -6,8 +6,12 @@ export YDOTOOL_SOCKET="${YDOTOOL_SOCKET:-$runtime/.ydotool_socket}"
 modifier_state_file="${WAYLAND_MODIFIER_STATE_FILE:-$runtime/wayland_modifier_state.env}"
 lock="$runtime/assistant-ydotool-type.lock"
 insert_mode="${ASSISTANT_INSERT_MODE:-paste}"
+paste_ready_timeout_ms="${ASSISTANT_PASTE_READY_TIMEOUT_MS:-1500}"
+paste_ready_retry_ms="${ASSISTANT_PASTE_READY_RETRY_MS:-300}"
+paste_ready_poll_s="${ASSISTANT_PASTE_READY_POLL_S:-0.01}"
+paste_publish_retries="${ASSISTANT_PASTE_PUBLISH_RETRIES:-2}"
 paste_settle_s="${ASSISTANT_PASTE_SETTLE_S:-0.02}"
-paste_restore_delay_s="${ASSISTANT_PASTE_RESTORE_DELAY_S:-0.15}"
+paste_restore_delay_s="${ASSISTANT_PASTE_RESTORE_DELAY_S:-0.5}"
 transient_mime="application/x-assistant-dictation-transient"
 
 exec 9>"$lock"
@@ -59,6 +63,71 @@ clipboard_backend=""
 clipboard_swapped=0
 wl_backup_file=""
 wl_had_clipboard=0
+expected_sha256=""
+
+now_ms() {
+	date +%s%3N
+}
+
+compute_sha256() {
+	local digest
+	digest="$(printf '%s' "$1" | sha256sum)" || return 1
+	printf '%s' "${digest%% *}"
+}
+
+verify_clipboard_once() {
+	local require_transient="$1"
+	local types read_mime="" actual_sha256=""
+
+	types="$(timeout 0.5s wl-paste --list-types 2>/dev/null || true)"
+	[[ -n "$types" ]] || return 1
+
+	# Never allow Ctrl+V while an image offer is still advertised on the clipboard.
+	if grep -Eq '^image/' <<<"$types"; then
+		return 1
+	fi
+
+	if ((require_transient)); then
+		grep -Fxq "$transient_mime" <<<"$types" || return 1
+	fi
+
+	if grep -Fxq 'text/plain;charset=utf-8' <<<"$types"; then
+		read_mime='text/plain;charset=utf-8'
+	elif grep -Fxq 'text/plain' <<<"$types"; then
+		read_mime='text/plain'
+	else
+		return 1
+	fi
+
+	if actual_sha256="$(timeout 0.5s wl-paste --no-newline --type "$read_mime" 2>/dev/null | sha256sum)"; then
+		[[ "${actual_sha256%% *}" == "$expected_sha256" ]] && return 0
+	fi
+	return 1
+}
+
+wait_for_clipboard_payload() {
+	local require_transient="$1"
+	local timeout_ms="$2"
+	local deadline_ms
+
+	command -v wl-paste >/dev/null 2>&1 || return 1
+	command -v sha256sum >/dev/null 2>&1 || return 1
+
+	deadline_ms=$(($(now_ms) + timeout_ms))
+	while true; do
+		if modifier_held; then
+			printf 'wayland-type-helper: refusing to type because a modifier key is currently held\n' >&2
+			return 5
+		fi
+		if verify_clipboard_once "$require_transient"; then
+			return 0
+		fi
+		if (($(now_ms) >= deadline_ms)); then
+			return 1
+		fi
+		sleep "$paste_ready_poll_s"
+	done
+}
 
 find_kdotool() {
 	local tool
@@ -92,9 +161,17 @@ restore_clipboard() {
 	clipboard_swapped=0
 	case "$clipboard_backend" in
 	copyq)
-		timeout 1s copyq eval "if (size() > 0) { var item = getItem(0); var payload = {}; for (var f in item) { if (!f.startsWith('application/x-copyq-') && item[f].length > 0) payload[f] = item[f]; } copy(payload); } else { copy(''); }" >/dev/null 2>&1 || true
+		# Only restore CopyQ item 0 if our transient offer is still active;
+		# do not clobber a newer manual copy made during the restore window.
+		timeout 1s copyq eval "if (!hasClipboardFormat('${transient_mime}')) { exit(); } if (size() > 0) { var item = getItem(0); var payload = {}; for (var f in item) { if (!f.startsWith('application/x-copyq-') && item[f].length > 0) payload[f] = item[f]; } copy(payload); } else { copy(''); }" >/dev/null 2>&1 || true
 		;;
 	wl)
+		# Only restore if the clipboard still holds our exact transient text.
+		if [[ -n "$expected_sha256" ]] && command -v wl-paste >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+			if ! verify_clipboard_once 0; then
+				return 0
+			fi
+		fi
 		if ((wl_had_clipboard)) && [[ -n "$wl_backup_file" && -f "$wl_backup_file" ]]; then
 			wl-copy --type text/plain <"$wl_backup_file" >/dev/null 2>&1 || true
 		else
@@ -130,16 +207,51 @@ paste_via_clipboard() {
 		return 5
 	fi
 
+	if ! command -v wl-paste >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1; then
+		printf 'wayland-type-helper: wl-paste or sha256sum unavailable; falling back to typing\n' >&2
+		return 1
+	fi
+
+	expected_sha256="$(compute_sha256 "$text")" || return 1
+
+	local verified=0 attempt wait_ms wait_status
 	if command -v copyq >/dev/null 2>&1; then
-		if timeout 1s copyq eval "var t = input(); copy({'text/plain;charset=utf-8': t, 'text/plain': t, 'UTF8_STRING': t, '${transient_mime}': '1'});" < <(printf '%s' "$text") >/dev/null 2>&1; then
-			clipboard_backend="copyq"
-			clipboard_swapped=1
+		for ((attempt = 1; attempt <= paste_publish_retries; attempt++)); do
+			if timeout 1s copyq eval "var t = input(); copy({'text/plain;charset=utf-8': t, 'text/plain': t, 'UTF8_STRING': t, '${transient_mime}': '1'});" < <(printf '%s' "$text") >/dev/null 2>&1; then
+				clipboard_backend="copyq"
+				clipboard_swapped=1
+				wait_ms="$paste_ready_timeout_ms"
+				if ((attempt < paste_publish_retries && paste_ready_retry_ms < wait_ms)); then
+					wait_ms="$paste_ready_retry_ms"
+				fi
+				wait_status=0
+				wait_for_clipboard_payload 1 "$wait_ms" || wait_status=$?
+				if ((wait_status == 0)); then
+					verified=1
+					break
+				elif ((wait_status == 5)); then
+					return 5
+				fi
+			else
+				break
+			fi
+		done
+		if ((verified == 0 && clipboard_swapped == 1)); then
+			printf 'wayland-type-helper: transient clipboard payload was not verified after CopyQ publish; cancelling Ctrl+V\n' >&2
+			restore_clipboard
+			clipboard_backend=""
 		fi
 	fi
 
-	if ((clipboard_swapped == 0)) && command -v wl-copy >/dev/null 2>&1; then
+	if ((verified == 0)) && command -v wl-copy >/dev/null 2>&1; then
+		local existing_types=""
+		existing_types="$(timeout 0.5s wl-paste --list-types 2>/dev/null || true)"
+		if grep -Eq '^image/' <<<"$existing_types"; then
+			printf 'wayland-type-helper: refusing wl-copy fallback while clipboard holds an image; falling back to typing\n' >&2
+			return 1
+		fi
 		wl_backup_file="$(mktemp "$runtime/assistant-clip-backup.XXXXXX")"
-		if command -v wl-paste >/dev/null 2>&1 && timeout 0.5s wl-paste --no-newline --type text/plain >"$wl_backup_file" 2>/dev/null; then
+		if timeout 0.5s wl-paste --no-newline --type text/plain >"$wl_backup_file" 2>/dev/null; then
 			wl_had_clipboard=1
 		else
 			wl_had_clipboard=0
@@ -147,12 +259,23 @@ paste_via_clipboard() {
 		if wl-copy --type text/plain < <(printf '%s' "$text") >/dev/null 2>&1; then
 			clipboard_backend="wl"
 			clipboard_swapped=1
+			wait_status=0
+			wait_for_clipboard_payload 0 "$paste_ready_timeout_ms" || wait_status=$?
+			if ((wait_status == 0)); then
+				verified=1
+			elif ((wait_status == 5)); then
+				return 5
+			else
+				printf 'wayland-type-helper: clipboard payload was not verified after wl-copy; cancelling Ctrl+V\n' >&2
+				restore_clipboard
+				clipboard_backend=""
+			fi
 		else
 			return 1
 		fi
 	fi
 
-	((clipboard_swapped)) || return 1
+	((verified)) || return 1
 
 	if [[ "$paste_settle_s" != "0" ]]; then
 		sleep "$paste_settle_s"
