@@ -95,11 +95,21 @@ find_direct_alsa_device() {
 stop_recorder() {
 	local pid="$1"
 	local description="$2"
+	local status=2
 	if ! kill -0 "$pid" 2>/dev/null; then
 		return 0
 	fi
 
 	log "Stopping $description recorder pid=$pid"
+	if command -v python3 >/dev/null 2>&1; then
+		status=0
+		python3 -S "$script_dir/stop-recorder.py" "$pid" >>"$log_file" 2>&1 || status=$?
+	fi
+	if ((status != 2)); then
+		return "$status"
+	fi
+
+	# Compatibility fallback for systems without pidfd support.
 	kill -INT "$pid" 2>/dev/null || true
 	for _ in {1..40}; do
 		kill -0 "$pid" 2>/dev/null || return 0
@@ -107,6 +117,11 @@ stop_recorder() {
 	done
 	log "Recorder did not stop after 2 seconds; terminating pid=$pid"
 	kill -TERM "$pid" 2>/dev/null || true
+	for _ in {1..40}; do
+		kill -0 "$pid" 2>/dev/null || return 0
+		sleep 0.05
+	done
+	return 1
 }
 
 launch_direct_alsa() {
@@ -138,7 +153,10 @@ fallback_to_direct_alsa_locked() {
 		log "PipeWire produced audio before fallback; keeping recording file=$audio_file"
 		return 0
 	fi
-	stop_recorder "$pipewire_pid" "PipeWire"
+	if ! stop_recorder "$pipewire_pid" "PipeWire"; then
+		log "ERROR: PipeWire has not exited; keeping the recording instead of switching to ALSA file=$audio_file"
+		return 1
+	fi
 	if (($(wav_bytes "$audio_file") > 44)); then
 		log "WARNING: PipeWire flushed audio during shutdown; preserving it instead of overwriting with ALSA file=$audio_file"
 		return 1
@@ -251,7 +269,11 @@ stop_recording() {
 	if [[ -f "$recorder_health_pid_file" ]]; then
 		kill "$(<"$recorder_health_pid_file")" 2>/dev/null || true
 	fi
-	stop_recorder "$pid" "$recorder_backend"
+	if ! stop_recorder "$pid" "$recorder_backend"; then
+		log "ERROR: recorder has not exited; not queueing an unfinished WAV pid=$pid file=$audio_file"
+		exec 8>&-
+		return 1
+	fi
 
 	audio_bytes="$(wav_bytes "$audio_file")"
 	if ((audio_bytes > 44)); then

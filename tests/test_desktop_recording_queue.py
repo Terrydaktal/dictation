@@ -56,19 +56,30 @@ with open(sys.argv[-1], 'wb', buffering=0) as output:
 
 CLIENT = r"""
 import os
+import runpy
 import sys
 from pathlib import Path
 
 root = Path(os.environ['FAKE_ROOT'])
-audio = Path(sys.argv[-1])
-with (root / 'attempts').open('a') as output:
-    output.write(audio.name + '\n')
-if not (root / 'server-ready').exists():
-    sys.exit(1)
-with (root / 'served').open('a') as output:
-    output.write(audio.name + '\n')
-"""
+client_script = sys.argv[sys.argv.index('python') + 1]
+client = runpy.run_path(client_script)
 
+def process_recording(audio):
+    with (root / 'attempts').open('a') as output:
+        output.write(audio.name + '\n')
+    if not (root / 'server-ready').exists():
+        return 1
+    with (root / 'served').open('a') as output:
+        output.write(audio.name + '\n')
+    with (root / 'worker-pids').open('a') as output:
+        output.write(f'{os.getpid()}\n')
+    return 0
+
+run_queue = client['run_queue']
+run_queue.__globals__['process_recording'] = process_recording
+assert sys.argv[-4] == '--queue'
+run_queue(Path(sys.argv[-3]), Path(sys.argv[-2]), int(sys.argv[-1]))
+"""
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "Linux flock required")
 class DesktopRecordingQueueTests(unittest.TestCase):
@@ -351,6 +362,7 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.assertEqual(wakeup.wait(timeout=2), 0)
         self.wait_for(lambda: not first.exists() and not second.exists())
         self.assertEqual(self.lines("served"), [first.name, second.name])
+        self.assertEqual(len(set(self.lines("worker-pids"))), 1)
         self.assertFalse(first.with_suffix(".json").exists())
         self.assertFalse(second.with_suffix(".json").exists())
 

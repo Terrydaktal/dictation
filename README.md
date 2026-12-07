@@ -16,8 +16,9 @@ dictation/
 ├── wayland-type-helper.sh               # Shared instant paste + paced ydotool fallback helper
 ├── whisper/
 │   ├── toggle.sh                        # Num++ start/stop toggle, PipeWire health check & ALSA fallback
-│   ├── queue-worker.sh                  # Persistent FIFO queue & exponential-backoff retry worker
-│   ├── transcribe-and-type.py           # Uploads WAV to :5001/transcribe_raw, inserts text, reports delivery
+│   ├── queue-worker.sh                  # Starts or wakes the single persistent queue consumer
+│   ├── stop-recorder.py                 # Signals the recorder and waits for exit with a Linux pidfd
+│   ├── transcribe-and-type.py           # Consumes the queue, uploads WAVs, inserts text, reports delivery
 │   └── net.local.dictation-whisper.desktop # KDE launcher for Num++
 ├── rambler/
 │   ├── toggle.sh                        # Num+- socat toggle (auto-starts stream-daemon.py)
@@ -54,7 +55,7 @@ dictation/
 
 ### Durable Offline Queue & Delivery Reporting (Whisper `Num++`)
 - Completed recordings wait under `$XDG_STATE_HOME/assistant-desktop-dictation/queue/` and survive server restarts or crashes.
-- `whisper/queue-worker.sh` sleeps on `$XDG_RUNTIME_DIR/assistant-desktop-dictation/worker-wakeup.fifo` when idle (so new recordings cannot race worker exit) and retries unavailable-server errors with exponential backoff (`ASSISTANT_QUEUE_RETRY_INITIAL_S`, default `1`; `ASSISTANT_QUEUE_RETRY_MAX_S`, default `30`).
+- `whisper/queue-worker.sh` starts one Python consumer that waits on `$XDG_RUNTIME_DIR/assistant-desktop-dictation/worker-wakeup.fifo` without starting Python per recording. Unavailable-server errors retry with exponential backoff (`ASSISTANT_QUEUE_RETRY_INITIAL_S`, default `1`; `ASSISTANT_QUEUE_RETRY_MAX_S`, default `30`).
 - Starting `whisper_service.py` (or invoking `whisper/queue-worker.sh`) immediately wakes the existing worker rather than waiting for the backoff timer or spawning a second consumer.
 - Logs are written to `$XDG_STATE_HOME/assistant-desktop-dictation/dictation.log`; control locks live under `$XDG_RUNTIME_DIR/assistant-desktop-dictation/`.
 - `whisper/transcribe-and-type.py` reports delivery timing and modifier refusals to `/desktop-delivery-report`; refused text is never retried as delayed keyboard input.

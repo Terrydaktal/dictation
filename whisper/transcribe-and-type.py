@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import time
@@ -186,11 +187,7 @@ def format_delivery_timing(
     return f"total_ms={total_ms} client_paste_ms={type_ms}"
 
 
-def main() -> int:
-    if len(sys.argv) != 2:
-        log(f"Usage: {Path(sys.argv[0]).name} AUDIO_FILE", error=True)
-        return 2
-    audio_path = Path(sys.argv[1])
+def process_recording(audio_path: Path) -> int:
     try:
         text, _timings, stop_requested_ms = transcribe(audio_path)
         if text:
@@ -215,6 +212,57 @@ def main() -> int:
     except Exception as exc:
         log(f"Desktop dictation failed: {exc}", error=True)
         return 1
+
+
+def run_queue(queue_dir: Path, current_recording: Path, wakeup_fd: int) -> None:
+    initial_delay = float(os.environ.get("ASSISTANT_QUEUE_RETRY_INITIAL_S", "1"))
+    max_delay = float(os.environ.get("ASSISTANT_QUEUE_RETRY_MAX_S", "30"))
+    retry_delay = initial_delay
+    os.set_blocking(wakeup_fd, False)
+    wakeup = select.poll()
+    wakeup.register(wakeup_fd, select.POLLIN)
+    log(f"Queue worker ready pid={os.getpid()}; waiting for completed recordings or server startup")
+    while True:
+        # Consume old wakeups before scanning, not after: a completion that
+        # races the scan must leave a notification for the wait below.
+        try:
+            os.read(wakeup_fd, 65536)
+        except BlockingIOError:
+            pass
+        recordings = sorted(queue_dir.glob("recording-*.wav"))
+        try:
+            active_path = current_recording.read_text().strip()
+        except FileNotFoundError:
+            active_path = ""
+        recording = next((path for path in recordings if str(path) != active_path), None)
+        if recording is None:
+            wakeup.poll()
+            retry_delay = initial_delay
+        elif process_recording(recording) == 0:
+            recording.unlink(missing_ok=True)
+            recording.with_suffix(".json").unlink(missing_ok=True)
+            retry_delay = initial_delay
+        else:
+            log(
+                f"Queue paused after failed transcription; preserved {recording}; "
+                f"retrying in {retry_delay:g}s or when woken",
+                error=True,
+            )
+            if wakeup.poll(round(retry_delay * 1000)):
+                log("Queue wakeup received; retrying pending recording now")
+                retry_delay = initial_delay
+            else:
+                retry_delay = min(max_delay, 2 * retry_delay)
+
+
+def main() -> int:
+    if len(sys.argv) == 5 and sys.argv[1] == "--queue":
+        run_queue(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]))
+        return 0
+    if len(sys.argv) == 2:
+        return process_recording(Path(sys.argv[1]))
+    log(f"Usage: {Path(sys.argv[0]).name} AUDIO_FILE", error=True)
+    return 2
 
 
 if __name__ == "__main__":
