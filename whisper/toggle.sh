@@ -17,6 +17,8 @@ toggle_lock="$runtime_root/toggle.lock"
 pipewire_health_delay_s="${ASSISTANT_PIPEWIRE_HEALTH_DELAY_S:-0.75}"
 pipewire_startup_timeout_ms="${ASSISTANT_PIPEWIRE_STARTUP_TIMEOUT_MS:-3000}"
 configured_alsa_device="${ASSISTANT_ALSA_DEVICE:-}"
+recording_tail_ms="${ASSISTANT_RECORDING_TAIL_MS:-220}"
+recording_ready_cue="${ASSISTANT_RECORDING_READY_CUE:-1}"
 
 mkdir -p "$queue_dir" "$runtime_root"
 exec 9>"$toggle_lock"
@@ -95,6 +97,8 @@ find_direct_alsa_device() {
 stop_recorder() {
 	local pid="$1"
 	local description="$2"
+	local stop_at_ms="${3:-0}"
+	local remaining
 	local status=2
 	if ! kill -0 "$pid" 2>/dev/null; then
 		return 0
@@ -103,13 +107,17 @@ stop_recorder() {
 	log "Stopping $description recorder pid=$pid"
 	if command -v python3 >/dev/null 2>&1; then
 		status=0
-		python3 -S "$script_dir/stop-recorder.py" "$pid" >>"$log_file" 2>&1 || status=$?
+		python3 -S "$script_dir/stop-recorder.py" "$pid" "$stop_at_ms" >>"$log_file" 2>&1 || status=$?
 	fi
 	if ((status != 2)); then
 		return "$status"
 	fi
 
 	# Compatibility fallback for systems without pidfd support.
+	remaining=$((stop_at_ms - $(date '+%s%3N')))
+	if ((remaining > 0)); then
+		sleep "$(printf '%d.%03d' $((remaining / 1000)) $((remaining % 1000)))"
+	fi
 	kill -INT "$pid" 2>/dev/null || true
 	for _ in {1..40}; do
 		kill -0 "$pid" 2>/dev/null || return 0
@@ -252,6 +260,7 @@ write_recording_metadata() {
 
 stop_recording() {
 	local pid audio_file recorder_backend recording_started_ms stop_requested_ms recording_ready_ms audio_bytes
+	local stop_at_ms=0
 	local queued=false
 	stop_requested_ms="$(date '+%s%3N')"
 	exec 8>"$recorder_action_lock_file"
@@ -269,7 +278,14 @@ stop_recording() {
 	if [[ -f "$recorder_health_pid_file" ]]; then
 		kill "$(<"$recorder_health_pid_file")" 2>/dev/null || true
 	fi
-	if ! stop_recorder "$pid" "$recorder_backend"; then
+	if [[ ! "$recording_tail_ms" =~ ^(0|[1-9][0-9]{0,3})$ ]] || ((recording_tail_ms > 1000)); then
+		log "WARNING: invalid ASSISTANT_RECORDING_TAIL_MS='$recording_tail_ms'; using 220ms"
+		recording_tail_ms=220
+	fi
+	if ((recording_tail_ms > 0 && $(wav_bytes "$audio_file") > 44)); then
+		stop_at_ms=$((stop_requested_ms + recording_tail_ms))
+	fi
+	if ! stop_recorder "$pid" "$recorder_backend" "$stop_at_ms"; then
 		log "ERROR: recorder has not exited; not queueing an unfinished WAV pid=$pid file=$audio_file"
 		exec 8>&-
 		return 1
@@ -344,6 +360,10 @@ start_recording() {
 	if [[ "$recorder_backend" == "pipewire" ]]; then
 		monitor_pipewire_startup "$audio_file" "$pid" >/dev/null 2>&1 8>&- 9>&- &
 		printf '%s\n' "$!" >"$recorder_health_pid_file"
+	fi
+	if [[ "$recording_ready_cue" == 1 ]] && command -v notify-send >/dev/null && command -v python3 >/dev/null; then
+		python3 -S "$script_dir/recording-ready.py" "$audio_file" "$current_file" \
+			>>"$log_file" 2>&1 8>&- 9>&- &
 	fi
 	start_worker
 }

@@ -5,9 +5,10 @@ import os
 import select
 import signal
 import sys
+import time
 
 
-def stop(pid: int) -> int:
+def stop(pid: int, stop_at_ms: int = 0) -> int:
     if pid <= 1:
         return 1
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
@@ -23,6 +24,9 @@ def stop(pid: int) -> int:
     try:
         exited = select.poll()
         exited.register(fd, select.POLLIN)
+        remaining_ms = stop_at_ms - time.time_ns() // 1_000_000
+        if remaining_ms > 0 and exited.poll(min(1000, remaining_ms)):
+            return 0
         for sig in (signal.SIGINT, signal.SIGTERM):
             if sig == signal.SIGTERM:
                 print(f"Recorder did not stop after 2 seconds; terminating pid={pid}", flush=True)
@@ -38,4 +42,4 @@ def stop(pid: int) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(stop(int(sys.argv[1])))
+    sys.exit(stop(int(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 0))

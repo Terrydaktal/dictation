@@ -81,6 +81,16 @@ assert sys.argv[-4] == '--queue'
 run_queue(Path(sys.argv[-3]), Path(sys.argv[-2]), int(sys.argv[-1]))
 """
 
+NOTIFY = r"""
+import json
+import os
+import sys
+from pathlib import Path
+with (Path(os.environ['FAKE_ROOT']) / 'ready-cues').open('a') as output:
+    output.write(json.dumps(sys.argv[1:]) + '\n')
+"""
+
+
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "Linux flock required")
 class DesktopRecordingQueueTests(unittest.TestCase):
     def setUp(self):
@@ -105,6 +115,7 @@ class DesktopRecordingQueueTests(unittest.TestCase):
             "ASSISTANT_PIPEWIRE_HEALTH_DELAY_S": "0.1",
             "ASSISTANT_PIPEWIRE_STARTUP_TIMEOUT_MS": "700",
             "ASSISTANT_ALSA_DEVICE": "plughw:fake,0",
+            "ASSISTANT_RECORDING_READY_CUE": "0",
         }
         self.env.pop("FAKE_EMPTY_PIPEWIRE", None)
         self.env.pop("FAKE_HOLD_STOP", None)
@@ -113,7 +124,8 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.env.pop("FAKE_ALSA_LIST", None)
         self.env.pop("FAKE_FLUSH_ON_STOP", None)
         self.env.pop("ASSISTANT_PIPEWIRE_LATENCY_MS", None)
-        for name, program in (("pw-record", RECORDER), ("arecord", RECORDER), ("uv", CLIENT)):
+        self.env.pop("ASSISTANT_RECORDING_TAIL_MS", None)
+        for name, program in (("pw-record", RECORDER), ("arecord", RECORDER), ("uv", CLIENT), ("notify-send", NOTIFY)):
             path = self.bin / name
             path.write_text(f"#!{sys.executable}\n" + program)
             path.chmod(0o755)
@@ -253,6 +265,28 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.assertTrue(first.exists())
         self.assertTrue(second.exists())
         self.assertTrue(second.with_suffix(".json").exists())
+
+    def test_stop_keeps_real_samples_after_the_stop_press(self):
+        audio = self.start_recording()
+        size_before_stop = audio.stat().st_size
+        self.toggle()
+        metadata = json.loads(audio.with_suffix(".json").read_text())
+        self.assertGreaterEqual(metadata["stop_finalize_ms"], 200)
+        # Fake capture writes 1600 bytes every 20 ms, including during the tail.
+        self.assertGreaterEqual(audio.stat().st_size - size_before_stop, 8 * 1600)
+
+    def test_ready_cue_waits_for_samples_and_is_silent(self):
+        self.env.update(ASSISTANT_RECORDING_READY_CUE="1", FAKE_PIPEWIRE_START_DELAY="0.25")
+        self.toggle()
+        path = Path((self.runtime / "current-audio-path").read_text().strip())
+        self.wait_for(path.exists)
+        self.assertEqual(path.stat().st_size, 44)
+        self.assertEqual(self.lines("ready-cues"), [])
+        self.wait_for(lambda: bool(self.lines("ready-cues")))
+        args = json.loads(self.lines("ready-cues")[0])
+        self.assertIn("--hint=boolean:suppress-sound:true", args)
+        self.assertIn("Recording ready", args)
+        self.toggle()
 
     def test_direct_alsa_fallback_does_not_inherit_action_lock(self):
         self.env["FAKE_EMPTY_PIPEWIRE"] = "1"
