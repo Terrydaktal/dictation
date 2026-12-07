@@ -31,6 +31,10 @@ previous = [json.loads(line) for line in log.read_text().splitlines()] if log.ex
 phase = 1 + sum(item['args'][0] == 'type' for item in previous)
 with log.open('a') as output:
     output.write(json.dumps({'args': args, 'text': text}) + '\n')
+if args[0] == 'key' and '47:1' in args and os.environ.get('FAKE_TRANSFER_RECEIPT'):
+    receipts = Path(os.environ['XDG_RUNTIME_DIR']) / 'assistant-desktop-dictation/paste-receipts'
+    for marker in receipts.glob('*/armed'):
+        marker.with_name('delivered').touch()
 if (args[0] == 'key' and len(args) > 4 and os.environ.get('FAKE_MODIFIER_AFTER_RELEASE')) or (
     args[0] == 'type' and os.environ.get('FAKE_MODIFIER_DURING_PHASE') == str(phase)
 ):
@@ -214,6 +218,7 @@ class WaylandPasteHelperTests(unittest.TestCase):
             "FAKE_WL_COPY_FAIL",
             "FAKE_WL_PASTE_TEXT",
             "FAKE_ACTIVE_CLASS",
+            "FAKE_TRANSFER_RECEIPT",
         ):
             self.env.pop(name, None)
 
@@ -273,6 +278,40 @@ class WaylandPasteHelperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         keys = [c["args"] for c in self.commands() if c["args"][0] == "key"]
         self.assertIn(["key", "--key-delay", "0", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"], keys)
+
+    def test_paste_reports_shortcut_before_restore_delay(self):
+        self.env["ASSISTANT_PASTE_TIMING"] = "1"
+        self.env["ASSISTANT_PASTE_TRACE"] = "1"
+        self.env["ASSISTANT_PASTE_RESTORE_DELAY_S"] = "0.05"
+        self.env["FAKE_ACTIVE_CLASS"] = "TelegramDesktop"
+        result = self.run_helper("Dictated text")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        times = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual(times["paste_target_class"], "TelegramDesktop")
+        self.assertEqual(times["paste_clipboard_backend"], "copyq")
+        self.assertEqual(times["paste_shortcut"], "ctrl_v")
+        self.assertEqual(times["clipboard_restore_trigger"], "timeout")
+        self.assertIn(
+            "application/x-assistant-dictation-trace-" + times["paste_trace_id"],
+            self.copyq_calls()[0]["args"][1],
+        )
+        self.assertGreaterEqual(float(times["clipboard_restore_begin"]), float(times["paste_shortcut_sent"]))
+        self.assertGreaterEqual(
+            float(times["clipboard_restore_finished"]) - float(times["paste_shortcut_sent"]),
+            0.05,
+        )
+
+    def test_confirmed_transfer_restores_before_fixed_timeout(self):
+        self.env.update(
+            ASSISTANT_PASTE_TIMING="1", ASSISTANT_PASTE_TRACE="1",
+            ASSISTANT_PASTE_RESTORE_DELAY_S="0.6", FAKE_TRANSFER_RECEIPT="1",
+        )
+        result = self.run_helper("Dictated text")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        markers = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertEqual(markers["clipboard_restore_trigger"], "transfer-complete")
+        self.assertLess(float(markers["clipboard_restore_begin"]) - float(markers["paste_shortcut_sent"]), 0.6)
+        self.assertTrue(json.loads((self.root / "clipboard.json").read_text())["restored"])
 
     def test_large_text_passes_via_stdin_without_arg_limit(self):
         text = "Keep every character.\n" * 10000

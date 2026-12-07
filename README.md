@@ -60,6 +60,9 @@ dictation/
 - `whisper/queue-worker.sh` starts one Python consumer that waits on `$XDG_RUNTIME_DIR/assistant-desktop-dictation/worker-wakeup.fifo` without starting Python per recording. Unavailable-server errors retry with exponential backoff (`ASSISTANT_QUEUE_RETRY_INITIAL_S`, default `1`; `ASSISTANT_QUEUE_RETRY_MAX_S`, default `30`).
 - Starting `whisper_service.py` (or invoking `whisper/queue-worker.sh`) immediately wakes the existing worker rather than waiting for the backoff timer or spawning a second consumer.
 - Logs are written to `$XDG_STATE_HOME/assistant-desktop-dictation/dictation.log`; control locks live under `$XDG_RUNTIME_DIR/assistant-desktop-dictation/`.
+- Clipboard paste reports time until the shortcut was sent separately from the wait and restore attempt. The shortcut timestamp does not guarantee the application has displayed the text.
+- With the KWin effect loaded, a native Wayland paste restores the clipboard shortly after the destination's text transfer closes. Otherwise it retains the fixed timeout and never overwrites a newer manual copy.
+- For intermittent misses on KDE Wayland, see [the scoped paste trace](paste-trace/README.md). It correlates the shortcut with real clipboard selection changes and text requests without recording clipboard contents.
 - `whisper/transcribe-and-type.py` reports delivery timing and modifier refusals to `/desktop-delivery-report`; refused text is never retried as delayed keyboard input.
 
 ### Shared Text Insertion (`wayland-type-helper.sh`)

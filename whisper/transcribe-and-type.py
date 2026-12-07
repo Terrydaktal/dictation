@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import select
 import subprocess
 import sys
@@ -141,15 +142,67 @@ def transcribe(audio_path: Path) -> tuple[str, dict[str, int], int]:
     return text, timings, stop_requested_ms
 
 
-def type_text(text: str) -> tuple[int, bool, str]:
+def paste_phase_times(
+    output: str, started_epoch: float, elapsed_ms: int
+) -> tuple[int, int] | None:
+    markers = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    try:
+        shortcut = float(markers["paste_shortcut_sent"].replace(",", "."))
+        restored = float(markers["clipboard_restore_finished"].replace(",", "."))
+        if not started_epoch <= shortcut <= restored:
+            return None
+        shortcut_ms = round((shortcut - started_epoch) * 1000)
+        restore_ms = round((restored - shortcut) * 1000)
+    except (KeyError, ValueError, OverflowError):
+        return None
+    if shortcut_ms + restore_ms > elapsed_ms + 1:
+        return None
+    return shortcut_ms, restore_ms
+
+
+def paste_target_details(output: str) -> str:
+    markers = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    backend = markers.get("paste_clipboard_backend")
+    shortcut = markers.get("paste_shortcut")
+    if (
+        "paste_shortcut_sent" not in markers
+        or backend not in {"copyq", "wl"}
+        or shortcut not in {"ctrl_v", "ctrl_shift_v"}
+    ):
+        return ""
+    target = markers.get("paste_target_class", "")
+    if not re.fullmatch(r"[-a-zA-Z0-9_.]{1,128}", target):
+        target = "unknown"
+    result = f"paste_target_class={target} paste_clipboard_backend={backend} paste_shortcut={shortcut}"
+    trace_id = markers.get("paste_trace_id", "")
+    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", trace_id):
+        result += f" paste_id={trace_id} clipboard_offer_tagged={int(backend == 'copyq')}"
+        restore_trigger = markers.get("clipboard_restore_trigger")
+        if restore_trigger in {"transfer-complete", "timeout"}:
+            result += f" clipboard_restore_trigger={restore_trigger}"
+        for key in ("paste_shortcut_sent", "clipboard_restore_begin", "clipboard_restore_finished"):
+            value = markers.get(key, "").replace(",", ".")
+            if re.fullmatch(r"[0-9]{9,12}\.[0-9]{6}", value):
+                result += f" {key}_epoch={value}"
+    return result
+
+
+def type_text(text: str) -> tuple[int, bool, str, tuple[int, int] | None, str]:
     started = time.monotonic()
+    started_epoch = time.time()
     result = subprocess.run(
-        [str(TYPE_HELPER)], input=text, text=True, capture_output=True, check=False
+        [str(TYPE_HELPER)], input=text, text=True, capture_output=True, check=False,
+        env={**os.environ, "ASSISTANT_PASTE_TIMING": "1"},
     )
     elapsed_ms = round((time.monotonic() - started) * 1000)
     if result.returncode == 0:
-        log(f"Desktop transcription typed with ydotool type_ms={elapsed_ms}")
-        return elapsed_ms, True, ""
+        return (
+            elapsed_ms,
+            True,
+            "",
+            paste_phase_times(result.stdout, started_epoch, elapsed_ms),
+            paste_target_details(result.stdout),
+        )
 
     details = (result.stderr or result.stdout).strip()
     if result.returncode == 5:
@@ -159,12 +212,13 @@ def type_text(text: str) -> tuple[int, bool, str]:
             if "during typing" in details
             else "modifier_key_held_before_typing"
         )
-        return elapsed_ms, False, reason
+        return elapsed_ms, False, reason, None, ""
     raise RuntimeError(details or f"Typing helper exited with status {result.returncode}")
 
 
 def format_delivery_timing(
-    timings: dict[str, int], stop_requested_ms: int, type_ms: int
+    timings: dict[str, int], stop_requested_ms: int, type_ms: int,
+    paste_phases: tuple[int, int] | None = None,
 ) -> str:
     total_ms = (
         max(0, round(time.time() * 1000) - stop_requested_ms)
@@ -173,7 +227,16 @@ def format_delivery_timing(
     )
     stop_to_upload_ms = timings.get("client_stop_to_upload_ms", -1)
     server_total_ms = timings.get("server_total_ms", -1)
-    measured_values = (stop_to_upload_ms, server_total_ms, type_ms)
+    delivery_ms = type_ms
+    delivery_fields = f"client_paste_ms={type_ms}"
+    if paste_phases is not None:
+        shortcut_ms, restore_ms = paste_phases
+        delivery_ms = shortcut_ms + restore_ms
+        delivery_fields = (
+            f"client_paste_shortcut_sent_ms={shortcut_ms} + "
+            f"client_clipboard_restore_ms={restore_ms}"
+        )
+    measured_values = (stop_to_upload_ms, server_total_ms, delivery_ms)
     if total_ms >= 0 and all(value >= 0 for value in measured_values):
         client_overhead_ms = total_ms - sum(measured_values)
         if client_overhead_ms >= 0:
@@ -182,9 +245,9 @@ def format_delivery_timing(
                 f"(client_stop_to_upload_ms={stop_to_upload_ms} + "
                 "client_network_and_delivery_overhead_ms="
                 f"{client_overhead_ms} + server_total_ms={server_total_ms} + "
-                f"client_paste_ms={type_ms})"
+                f"{delivery_fields})"
             )
-    return f"total_ms={total_ms} client_paste_ms={type_ms}"
+    return f"total_ms={total_ms} {delivery_fields.replace(' + ', ' ')}"
 
 
 def process_recording(audio_path: Path) -> int:
@@ -192,16 +255,23 @@ def process_recording(audio_path: Path) -> int:
         text, _timings, stop_requested_ms = transcribe(audio_path)
         if text:
             try:
-                type_ms, inserted, refusal_reason = type_text(text)
+                type_ms, inserted, refusal_reason, paste_phases, paste_target = type_text(text)
             except Exception as exc:
                 report_delivery("failed", f"error={exc}")
                 raise
             delivery_details = format_delivery_timing(
-                _timings, stop_requested_ms, type_ms
+                _timings, stop_requested_ms, type_ms, paste_phases
             )
             if refusal_reason:
                 delivery_details += f" refusal_reason={refusal_reason}"
-            log(f"Desktop delivery timing {delivery_details}")
+            if paste_target:
+                delivery_details += f" {paste_target}"
+            label = (
+                "Paste shortcut sent (unconfirmed)"
+                if paste_phases is not None or paste_target
+                else "Desktop delivery timing"
+            )
+            log(f"{label}: {delivery_details}")
             report_delivery(
                 "complete" if inserted else "refused",
                 delivery_details,

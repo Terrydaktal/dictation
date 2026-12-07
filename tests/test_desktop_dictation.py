@@ -19,6 +19,31 @@ SPEC.loader.exec_module(transcribe_and_type)
 
 
 class DeliveryTimingFormatTests(unittest.TestCase):
+    @patch.object(transcribe_and_type.time, "time", return_value=2.0)
+    def test_breakdown_splits_paste_and_restore(self, _mock_time):
+        self.assertEqual(
+            transcribe_and_type.format_delivery_timing(
+                {"client_stop_to_upload_ms": 45, "server_total_ms": 345},
+                stop_requested_ms=1000,
+                type_ms=605,
+                paste_phases=(90, 512),
+            ),
+            "total_ms=1000 (client_stop_to_upload_ms=45 + "
+            "client_network_and_delivery_overhead_ms=8 + server_total_ms=345 + "
+            "client_paste_shortcut_sent_ms=90 + client_clipboard_restore_ms=512)",
+        )
+
+    def test_parses_helper_markers(self):
+        self.assertEqual(
+            transcribe_and_type.paste_phase_times(
+                "paste_shortcut_sent=5.090000\nclipboard_restore_finished=5.602000\n",
+                5.0,
+                605,
+            ),
+            (90, 512),
+        )
+        self.assertIsNone(transcribe_and_type.paste_phase_times("", 5.0, 605))
+
     @patch.object(transcribe_and_type.time, "time", return_value=2.002)
     def test_total_breakdown_names_non_server_overhead(self, _mock_time):
         details = transcribe_and_type.format_delivery_timing(
@@ -65,7 +90,7 @@ class DesktopDeliveryReportTests(unittest.TestCase):
         self,
         *,
         text="Test transcript.",
-        paste_result=(65, True, ""),
+        paste_result=(65, True, "", None, ""),
         paste_error=None,
         transcription_error=None,
     ):
@@ -91,9 +116,22 @@ class DesktopDeliveryReportTests(unittest.TestCase):
         type_text.assert_called_once_with("Test transcript.")
         report.assert_called_once_with("complete", "total_ms=-1 client_paste_ms=65")
 
+    def test_clipboard_paste_reports_target_and_shortcut(self):
+        diagnostics = transcribe_and_type.paste_target_details(
+            "paste_shortcut_sent=1.5\npaste_target_class=TelegramDesktop\n"
+            "paste_clipboard_backend=copyq\npaste_shortcut=ctrl_v\n"
+        )
+        exit_code, _, report = self.run_client(paste_result=(65, True, "", (24, 41), diagnostics))
+        self.assertEqual(exit_code, 0)
+        report.assert_called_once_with(
+            "complete", "total_ms=-1 client_paste_shortcut_sent_ms=24 "
+            "client_clipboard_restore_ms=41 paste_target_class=TelegramDesktop "
+            "paste_clipboard_backend=copyq paste_shortcut=ctrl_v",
+        )
+
     def test_modifier_refusal_reports_refused(self):
         exit_code, _, report = self.run_client(
-            paste_result=(12, False, "modifier_pressed_during_typing"),
+            paste_result=(12, False, "modifier_pressed_during_typing", None, ""),
         )
         self.assertEqual(exit_code, 0)
         report.assert_called_once_with(

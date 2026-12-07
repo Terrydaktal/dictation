@@ -1,0 +1,9 @@
+{
+    "KPlugin": {
+        "Name": "Dictation Paste Trace",
+        "Description": "Trace clipboard requests around explicitly tagged dictation pastes",
+        "License": "GPL-2.0-or-later",
+        "EnabledByDefault": false
+    },
+    "X-KDE-ConfigModule": ""
+}

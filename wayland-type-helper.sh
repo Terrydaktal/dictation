@@ -13,6 +13,13 @@ paste_publish_retries="${ASSISTANT_PASTE_PUBLISH_RETRIES:-2}"
 paste_settle_s="${ASSISTANT_PASTE_SETTLE_S:-0.02}"
 paste_restore_delay_s="${ASSISTANT_PASTE_RESTORE_DELAY_S:-0.5}"
 transient_mime="application/x-assistant-dictation-transient"
+paste_trace_id=""
+paste_receipt_dir=""
+paste_restore_trigger=timeout
+if [[ "${ASSISTANT_PASTE_TRACE:-0}" == 1 || -f "$runtime/assistant-desktop-dictation/paste-trace.enabled" ||
+	("${ASSISTANT_PASTE_EARLY_RESTORE:-1}" == 1 && -f "$runtime/assistant-desktop-dictation/paste-receipts.available") ]]; then
+	IFS= read -r paste_trace_id </proc/sys/kernel/random/uuid || paste_trace_id=""
+fi
 
 exec 9>"$lock"
 flock -x 9
@@ -140,20 +147,12 @@ find_kdotool() {
 	printf '%s' "$tool"
 }
 
-paste_shortcut_for_active_window() {
-	local focus_tool active_class=""
+active_window_class() {
+	local focus_tool
 	focus_tool="$(find_kdotool)"
 	if [[ -n "$focus_tool" ]]; then
-		active_class="$(timeout 0.2s "$focus_tool" getactivewindow getwindowclassname 2>/dev/null || true)"
+		timeout 0.2s "$focus_tool" getactivewindow getwindowclassname 2>/dev/null || true
 	fi
-	case "${active_class,,}" in
-	konsole | org.kde.konsole | kitty | alacritty | wezterm | org.wezfurlong.wezterm | foot | gnome-terminal | gnome-terminal-server | ghostty | com.mitchellh.ghostty)
-		printf 'ctrl_shift_v'
-		;;
-	*)
-		printf 'ctrl_v'
-		;;
-	esac
 }
 
 restore_clipboard() {
@@ -181,6 +180,43 @@ restore_clipboard() {
 	esac
 }
 
+arm_paste_receipt() {
+	[[ -n "$paste_trace_id" && "$clipboard_backend" == copyq &&
+		"${ASSISTANT_PASTE_EARLY_RESTORE:-1}" == 1 ]] || return 0
+	local parent="$runtime/assistant-desktop-dictation/paste-receipts"
+	if (
+		umask 077
+		mkdir -p -- "$parent"
+	) && mkdir -m 700 -- "$parent/$paste_trace_id"; then
+		paste_receipt_dir="$parent/$paste_trace_id"
+		: >"$paste_receipt_dir/armed"
+	fi
+}
+
+wait_to_restore_clipboard() {
+	[[ "$paste_restore_delay_s" != 0 ]] || return 0
+	if [[ -z "$paste_receipt_dir" || ! "$paste_restore_delay_s" =~ ^([0-9]{1,3})(\.([0-9]{1,6}))?$ ]]; then
+		sleep "$paste_restore_delay_s"
+		return
+	fi
+	local seconds="${BASH_REMATCH[1]}" fraction="${BASH_REMATCH[3]}000000"
+	local stamp="$EPOCHREALTIME" deadline now
+	now="${stamp//[.,]/}"
+	deadline=$((now + 10#$seconds * 1000000 + 10#${fraction:0:6}))
+	while :; do
+		if [[ -f "$paste_receipt_dir/delivered" ]]; then
+			paste_restore_trigger=transfer-complete
+			# Allow editors that request a second text MIME type to finish.
+			sleep 0.03
+			return
+		fi
+		stamp="$EPOCHREALTIME"
+		now="${stamp//[.,]/}"
+		((now < deadline)) || return 0
+		sleep 0.01
+	done
+}
+
 cleanup() {
 	if [[ -n "$type_pid" ]]; then
 		kill -TERM "$type_pid" 2>/dev/null || true
@@ -191,6 +227,9 @@ cleanup() {
 		wait "$watch_pid" 2>/dev/null || true
 	fi
 	restore_clipboard
+	if [[ -n "$paste_receipt_dir" ]]; then
+		rm -rf -- "$paste_receipt_dir"
+	fi
 	if [[ -n "$wl_backup_file" ]]; then
 		rm -f -- "$wl_backup_file"
 		wl_backup_file=""
@@ -214,10 +253,13 @@ paste_via_clipboard() {
 
 	expected_sha256="$(compute_sha256 "$text")" || return 1
 
-	local verified=0 attempt wait_ms wait_status
+	local verified=0 attempt wait_ms wait_status trace_mime=""
+	if [[ -n "$paste_trace_id" ]]; then
+		trace_mime="offer['application/x-assistant-dictation-trace-${paste_trace_id}'] = '1';"
+	fi
 	if command -v copyq >/dev/null 2>&1; then
 		for ((attempt = 1; attempt <= paste_publish_retries; attempt++)); do
-			if timeout 1s copyq eval "var t = input(); copy({'text/plain;charset=utf-8': t, 'text/plain': t, 'UTF8_STRING': t, '${transient_mime}': '1'});" < <(printf '%s' "$text") >/dev/null 2>&1; then
+			if timeout 1s copyq eval "var t = input(); var offer = {'text/plain;charset=utf-8': t, 'text/plain': t, 'UTF8_STRING': t, '${transient_mime}': '1'}; $trace_mime copy(offer);" < <(printf '%s' "$text") >/dev/null 2>&1; then
 				clipboard_backend="copyq"
 				clipboard_swapped=1
 				wait_ms="$paste_ready_timeout_ms"
@@ -281,21 +323,48 @@ paste_via_clipboard() {
 		sleep "$paste_settle_s"
 	fi
 
+	local target_class shortcut
+	local -a paste_keys
+	target_class="$(active_window_class)"
+	case "${target_class,,}" in
+	konsole | org.kde.konsole | kitty | alacritty | wezterm | org.wezfurlong.wezterm | foot | gnome-terminal | gnome-terminal-server | ghostty | com.mitchellh.ghostty)
+		shortcut=ctrl_shift_v
+		paste_keys=(29:1 42:1 47:1 47:0 42:0 29:0)
+		;;
+	*)
+		shortcut=ctrl_v
+		paste_keys=(29:1 47:1 47:0 29:0)
+		;;
+	esac
+	arm_paste_receipt
 	if modifier_held; then
 		printf 'wayland-type-helper: refusing to type because a modifier key is currently held\n' >&2
 		return 5
 	fi
-
-	if [[ "$(paste_shortcut_for_active_window)" == "ctrl_shift_v" ]]; then
-		ydotool key --key-delay 0 29:1 42:1 47:1 47:0 42:0 29:0
-	else
-		ydotool key --key-delay 0 29:1 47:1 47:0 29:0
+	if ! ydotool key --key-delay 0 "${paste_keys[@]}"; then
+		printf 'wayland-type-helper: failed to send the paste shortcut\n' >&2
+		return 6
 	fi
 
-	if [[ "$paste_restore_delay_s" != "0" ]]; then
-		sleep "$paste_restore_delay_s"
+	if [[ "${ASSISTANT_PASTE_TIMING:-0}" == 1 ]]; then
+		printf 'paste_shortcut_sent=%s\n' "$EPOCHREALTIME"
+		# Record the application class, not the window title, which can contain private text.
+		[[ "$target_class" =~ ^[-a-zA-Z0-9_.]{1,128}$ ]] || target_class=unknown
+		printf 'paste_target_class=%s\n' "$target_class"
+		printf 'paste_clipboard_backend=%s\npaste_shortcut=%s\n' "$clipboard_backend" "$shortcut"
+		if [[ -n "$paste_trace_id" ]]; then
+			printf 'paste_trace_id=%s\n' "$paste_trace_id"
+		fi
+	fi
+	wait_to_restore_clipboard
+	if [[ -n "$paste_trace_id" && "${ASSISTANT_PASTE_TIMING:-0}" == 1 ]]; then
+		printf 'clipboard_restore_begin=%s\n' "$EPOCHREALTIME"
 	fi
 	restore_clipboard
+	if [[ "${ASSISTANT_PASTE_TIMING:-0}" == 1 ]]; then
+		printf 'clipboard_restore_finished=%s\n' "$EPOCHREALTIME"
+		printf 'clipboard_restore_trigger=%s\n' "$paste_restore_trigger"
+	fi
 	return 0
 }
 
@@ -348,8 +417,8 @@ if [[ "$insert_mode" == "paste" ]]; then
 	paste_via_clipboard || paste_status=$?
 	if ((paste_status == 0)); then
 		exit 0
-	elif ((paste_status == 5)); then
-		exit 5
+	elif ((paste_status != 1)); then
+		exit "$paste_status"
 	fi
 	# Fall through to direct ydotool typing when no clipboard provider is available.
 fi
