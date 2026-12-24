@@ -44,9 +44,11 @@ import wave
 RAMBLER_DIR = Path(__file__).resolve().parent
 if str(RAMBLER_DIR) not in sys.path:
     sys.path.insert(0, str(RAMBLER_DIR))
+sys.path.insert(0, str(RAMBLER_DIR.parent))
 
 import httpx  # noqa: E402
 import s3  # noqa: E402
+from recording_history import WAV_HEADER_BYTES, archive_recording  # noqa: E402
 
 RUNTIME_ROOT = Path(
     os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -56,8 +58,6 @@ STATE_ROOT = Path(
 ) / "rambler-desktop-dictation"
 ACTIVE_DIR = STATE_ROOT / "active"
 FAILED_DIR = STATE_ROOT / "failed"
-LAST_DELIVERED_WAV = STATE_ROOT / "last_delivered.wav"
-MAX_LAST_DELIVERED_BYTES = 10 * 1024 * 1024
 SOCK_PATH = RUNTIME_ROOT / "control.sock"
 LOCK_PATH = RUNTIME_ROOT / "daemon.lock"
 PID_PATH = RUNTIME_ROOT / "daemon.pid"
@@ -748,17 +748,11 @@ class LiveSession:
             log(f"WARNING: could not preserve failed WAV {self._wav_path}: {exc}")
             return self._wav_path
 
-    def _retain_last_delivered_wav(self) -> None:
-        if not self._wav_path.exists():
-            return
+    def _archive_wav(self) -> None:
         try:
-            size = self._wav_path.stat().st_size
-            if 0 < size <= MAX_LAST_DELIVERED_BYTES:
-                shutil.move(str(self._wav_path), str(LAST_DELIVERED_WAV))
-                return
+            archive_recording(self._wav_path, "rambler")
         except OSError as exc:
-            log(f"WARNING: could not retain last_delivered.wav ({exc})")
-        self._cleanup_wav()
+            log(f"WARNING: could not archive {self._wav_path} ({exc})")
 
     def _cleanup_wav(self) -> None:
         try:
@@ -817,6 +811,11 @@ class LiveSession:
             cur_seg.close_input()
             self._close_wav()
 
+        if not self._wav_path.is_file() or self._wav_path.stat().st_size <= WAV_HEADER_BYTES:
+            self._cleanup_wav()
+            log("Rambler recorded no microphone audio")
+            return
+
         # Wait for all segments (earlier segments usually already finished while speaking)
         for seg in self._segments:
             seg.wait_done(timeout=120.0)
@@ -867,8 +866,6 @@ class LiveSession:
             parts = [s.text for s in self._segments if s.text]
             text = " ".join(parts).strip()
 
-        self._retain_last_delivered_wav()
-
         tail_avg_rms, tail_max_rms = last_seg.tail_rms_summary()
         st = last_seg.last_call_stats
         log(
@@ -889,6 +886,7 @@ class LiveSession:
 
         if not text:
             log("Rambler S3 returned an empty transcription")
+            self._archive_wav()
             return
 
         try:
@@ -905,8 +903,12 @@ class LiveSession:
             if refusal_reason:
                 details += f" refusal_reason={refusal_reason}"
             log(f"Rambler live delivery timing {details}")
+            if inserted:
+                self._archive_wav()
+            else:
+                log(f"Rambler paste refused; preserved audio at {self._preserve_failed_wav()}")
         except Exception as exc:  # noqa: BLE001
-            log(f"ERROR: Rambler typing failed: {exc}")
+            log(f"ERROR: Rambler typing failed: {exc}; preserved audio at {self._preserve_failed_wav()}")
 
 
 class Daemon:

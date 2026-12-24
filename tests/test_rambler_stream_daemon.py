@@ -124,26 +124,26 @@ class RamblerStreamDaemonTests(unittest.TestCase):
         self.assertEqual(seg.text, "recovered final sentence")
         self.assertIsNone(seg.error)
 
-    def test_retain_last_delivered_wav_overwrites_rolling_file(self):
+    def test_rambler_and_whisper_share_a_bounded_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            target = root / "last_delivered.wav"
-            wav1 = root / "rec1.wav"
-            wav2 = root / "rec2.wav"
-            wav1.write_bytes(b"A" * 128)
-            wav2.write_bytes(b"B" * 256)
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(root)}):
+                session = object.__new__(daemon_mod.LiveSession)
+                for i in range(21):
+                    wav = root / f"recording-{i:03}.wav"
+                    wav.write_bytes(bytes([i]) * 128)
+                    if i % 2 == 0:
+                        session._wav_path = wav
+                        session._archive_wav()
+                    else:
+                        daemon_mod.archive_recording(wav, "whisper")
+                    self.assertFalse(wav.exists())
 
-            with mock.patch.object(daemon_mod, "LAST_DELIVERED_WAV", target):
-                sess = object.__new__(daemon_mod.LiveSession)
-                sess._wav_path = wav1
-                sess._retain_last_delivered_wav()
-                self.assertFalse(wav1.exists())
-                self.assertEqual(target.read_bytes(), b"A" * 128)
-
-                sess._wav_path = wav2
-                sess._retain_last_delivered_wav()
-                self.assertFalse(wav2.exists())
-                self.assertEqual(target.read_bytes(), b"B" * 256)
+            history = root / "assistant-desktop-dictation" / "history"
+            self.assertEqual(len(list(history.glob("*.wav"))), 20)
+            self.assertFalse((history / "recording-000-rambler.wav").exists())
+            self.assertEqual((history / "recording-001-whisper.wav").read_bytes(), bytes([1]) * 128)
+            self.assertEqual((history / "recording-020-rambler.wav").read_bytes(), bytes([20]) * 128)
 
     def test_s3_load_headers_from_env_file_and_missing_raises(self):
         with tempfile.TemporaryDirectory() as tmp:

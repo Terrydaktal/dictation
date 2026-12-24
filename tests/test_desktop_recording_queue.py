@@ -69,6 +69,8 @@ def process_recording(audio):
         output.write(audio.name + '\n')
     if not (root / 'server-ready').exists():
         return 1
+    if (root / 'refuse-paste').exists():
+        return 3
     with (root / 'served').open('a') as output:
         output.write(audio.name + '\n')
     with (root / 'worker-pids').open('a') as output:
@@ -399,6 +401,22 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.assertEqual(len(set(self.lines("worker-pids"))), 1)
         self.assertFalse(first.with_suffix(".json").exists())
         self.assertFalse(second.with_suffix(".json").exists())
+        history = self.queue.parent / "history"
+        self.assertEqual(sorted(file.name for file in history.glob("*.wav")), [
+            "recording-001-whisper.wav", "recording-002-whisper.wav",
+        ])
+        self.assertEqual((history / "recording-001-whisper.wav").read_bytes(), b"RIFF" + bytes(160))
+
+    def test_refused_paste_is_preserved_outside_automatic_retries(self):
+        audio = self.add_completed("recording-001.wav")
+        (self.root / "server-ready").touch()
+        (self.root / "refuse-paste").touch()
+        self.launch("queue-worker.sh")
+        preserved = self.queue / "undelivered" / audio.name
+        self.wait_for(preserved.exists)
+        self.assertFalse(audio.exists())
+        self.assertEqual(self.lines("attempts"), [audio.name])
+        self.assertFalse((self.queue.parent / "history").exists())
 
     def test_background_wakeup_resumes_existing_retry(self):
         audio = self.add_completed("recording-001.wav")

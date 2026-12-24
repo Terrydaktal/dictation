@@ -133,7 +133,7 @@ class DesktopDeliveryReportTests(unittest.TestCase):
         exit_code, _, report = self.run_client(
             paste_result=(12, False, "modifier_pressed_during_typing", None, ""),
         )
-        self.assertEqual(exit_code, 0)
+        self.assertEqual(exit_code, 3)
         report.assert_called_once_with(
             "refused", "total_ms=-1 client_paste_ms=12 "
             "refusal_reason=modifier_pressed_during_typing",

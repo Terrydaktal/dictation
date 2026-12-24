@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from enum import IntEnum
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from recording_history import WAV_HEADER_BYTES, archive_recording  # noqa: E402
 
 
 WHISPER_SERVER_URL = os.environ.get(
@@ -250,7 +254,13 @@ def format_delivery_timing(
     return f"total_ms={total_ms} {delivery_fields.replace(' + ', ' ')}"
 
 
-def process_recording(audio_path: Path) -> int:
+class RecordingOutcome(IntEnum):
+    COMPLETE = 0
+    RETRY = 1
+    REFUSED = 3
+
+
+def process_recording(audio_path: Path) -> RecordingOutcome:
     try:
         text, _timings, stop_requested_ms = transcribe(audio_path)
         if text:
@@ -276,18 +286,32 @@ def process_recording(audio_path: Path) -> int:
                 "complete" if inserted else "refused",
                 delivery_details,
             )
+            if not inserted:
+                return RecordingOutcome.REFUSED
         else:
             log("Whisper returned an empty transcription")
-        return 0
+        return RecordingOutcome.COMPLETE
     except Exception as exc:
         log(f"Desktop dictation failed: {exc}", error=True)
-        return 1
+        return RecordingOutcome.RETRY
+
+
+def settle_recording(recording: Path, outcome: RecordingOutcome, queue_dir: Path) -> None:
+    if outcome == RecordingOutcome.REFUSED:
+        undelivered = queue_dir / "undelivered"
+        undelivered.mkdir(mode=0o700, exist_ok=True)
+        target = recording.rename(undelivered / recording.name)
+        log(f"Paste refused; kept {target} for manual recovery")
+    else:
+        archive_recording(recording, "whisper", queue_dir.parent / "history")
+    recording.with_suffix(".json").unlink(missing_ok=True)
 
 
 def run_queue(queue_dir: Path, current_recording: Path, wakeup_fd: int) -> None:
     initial_delay = float(os.environ.get("ASSISTANT_QUEUE_RETRY_INITIAL_S", "1"))
     max_delay = float(os.environ.get("ASSISTANT_QUEUE_RETRY_MAX_S", "30"))
     retry_delay = initial_delay
+    pending_move: tuple[Path, RecordingOutcome] | None = None
     os.set_blocking(wakeup_fd, False)
     wakeup = select.poll()
     wakeup.register(wakeup_fd, select.POLLIN)
@@ -308,16 +332,35 @@ def run_queue(queue_dir: Path, current_recording: Path, wakeup_fd: int) -> None:
         if recording is None:
             wakeup.poll()
             retry_delay = initial_delay
-        elif process_recording(recording) == 0:
-            recording.unlink(missing_ok=True)
-            recording.with_suffix(".json").unlink(missing_ok=True)
-            retry_delay = initial_delay
         else:
-            log(
-                f"Queue paused after failed transcription; preserved {recording}; "
-                f"retrying in {retry_delay:g}s or when woken",
-                error=True,
+            try:
+                size = recording.stat().st_size
+            except FileNotFoundError:
+                continue
+            if size <= WAV_HEADER_BYTES:
+                recording.unlink(missing_ok=True)
+                recording.with_suffix(".json").unlink(missing_ok=True)
+                continue
+            outcome = (
+                pending_move[1] if pending_move is not None and pending_move[0] == recording
+                else process_recording(recording)
             )
+            if outcome != RecordingOutcome.RETRY:
+                try:
+                    settle_recording(recording, outcome, queue_dir)
+                except OSError as exc:
+                    pending_move = (recording, outcome) if recording.exists() else None
+                    log(f"Could not finish moving {recording}: {exc}", error=True)
+                else:
+                    pending_move = None
+                    retry_delay = initial_delay
+                    continue
+            else:
+                log(
+                    f"Queue paused after failed transcription; preserved {recording}; "
+                    f"retrying in {retry_delay:g}s or when woken",
+                    error=True,
+                )
             if wakeup.poll(round(retry_delay * 1000)):
                 log("Queue wakeup received; retrying pending recording now")
                 retry_delay = initial_delay
