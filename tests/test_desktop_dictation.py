@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -67,6 +68,27 @@ class DeliveryTimingFormatTests(unittest.TestCase):
 
 
 class DesktopDeliveryReportTests(unittest.TestCase):
+    def test_retry_pads_upload_once_without_modifying_recording(self):
+        pcm = b"\x23\x01\xff\x7f" * 8000
+        with tempfile.TemporaryDirectory() as directory:
+            audio_path = Path(directory) / "recording.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                audio.writeframes(pcm)
+            original = audio_path.read_bytes()
+            for _ in range(2):
+                response = io.BytesIO(b'{"text":"test"}')
+                with (
+                    patch.object(transcribe_and_type.urllib.request, "urlopen", return_value=response) as send,
+                    patch.object(transcribe_and_type, "log"),
+                ):
+                    transcribe_and_type.transcribe(audio_path)
+                with wave.open(io.BytesIO(send.call_args.args[0].data), "rb") as upload:
+                    self.assertEqual(upload.getnframes(), 16000 + 4800)
+                    self.assertEqual(upload.readframes(4800), bytes(9600))
+                    self.assertEqual(upload.readframes(16000), pcm)
+                self.assertEqual(audio_path.read_bytes(), original)
+
     def test_upload_declares_that_desktop_will_report_delivery(self):
         with tempfile.TemporaryDirectory() as directory:
             audio_path = Path(directory) / "fixture.wav"

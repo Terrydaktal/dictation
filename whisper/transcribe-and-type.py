@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from enum import IntEnum
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from recording_history import WAV_HEADER_BYTES, archive_recording  # noqa: E402
@@ -26,6 +28,7 @@ DELIVERY_REPORT_URL = os.environ.get(
     ),
 )
 TYPE_HELPER = Path(__file__).resolve().parent.parent / "wayland-type-helper.sh"
+LEADING_SILENCE_MS = 300
 
 
 def log(message: str, *, error: bool = False) -> None:
@@ -69,6 +72,25 @@ def metadata_integer(metadata: dict, key: str) -> int:
     return value if value >= 0 else -1
 
 
+def recording_for_upload(audio_path: Path) -> bytes:
+    """Pad the upload only. The queue and history always keep the original WAV."""
+    try:
+        with wave.open(str(audio_path), "rb") as src:
+            params = src.getparams()
+            if (params.nchannels, params.sampwidth, params.framerate) != (1, 2, 16000) or not params.nframes:
+                return audio_path.read_bytes()
+            output = io.BytesIO()
+            with wave.open(output, "wb") as dst:
+                dst.setparams(params)
+                dst.writeframesraw(bytes(params.framerate * LEADING_SILENCE_MS // 1000 * params.sampwidth))
+                while frames := src.readframes(65536):
+                    dst.writeframesraw(frames)
+            return output.getvalue()
+    except (wave.Error, EOFError):
+        # Older or interrupted captures may still be decodable by the server.
+        return audio_path.read_bytes()
+
+
 def transcribe(audio_path: Path) -> tuple[str, dict[str, int], int]:
     metadata = read_recording_metadata(audio_path)
     worker_started_ms = round(time.time() * 1000)
@@ -80,7 +102,7 @@ def transcribe(audio_path: Path) -> tuple[str, dict[str, int], int]:
         else -1
     )
     file_read_started = time.monotonic()
-    audio_data = audio_path.read_bytes()
+    audio_data = recording_for_upload(audio_path)
     file_read_ms = round((time.monotonic() - file_read_started) * 1000)
     upload_started_ms = round(time.time() * 1000)
     stop_to_upload_ms = (
