@@ -84,7 +84,7 @@ compute_sha256() {
 
 verify_clipboard_once() {
 	local require_transient="$1"
-	local types read_mime="" actual_sha256=""
+	local types owner read_mime="" actual_sha256=""
 
 	types="$(timeout 0.5s wl-paste --list-types 2>/dev/null || true)"
 	[[ -n "$types" ]] || return 1
@@ -96,6 +96,12 @@ verify_clipboard_once() {
 
 	if ((require_transient)); then
 		grep -Fxq "$transient_mime" <<<"$types" || return 1
+		# CopyQ's server offers the same bytes before its provider takes over.
+		# A paste straddling that handoff can read an invalidated Wayland offer.
+		if grep -Fxq 'application/x-copyq-owner' <<<"$types"; then
+			owner="$(timeout 0.5s wl-paste --no-newline --type application/x-copyq-owner 2>/dev/null)" || return 1
+			[[ "$owner" == *'<cmd/provideClipboard-'* ]] || return 1
+		fi
 	fi
 
 	if grep -Fxq 'text/plain;charset=utf-8' <<<"$types"; then
@@ -194,7 +200,10 @@ arm_paste_receipt() {
 }
 
 wait_to_restore_clipboard() {
-	[[ "$paste_restore_delay_s" != 0 ]] || return 0
+	if [[ "$paste_restore_delay_s" =~ ^0+(\.0+)?$ ]]; then
+		paste_restore_trigger=disabled
+		return 0
+	fi
 	if [[ -z "$paste_receipt_dir" || ! "$paste_restore_delay_s" =~ ^([0-9]{1,3})(\.([0-9]{1,6}))?$ ]]; then
 		sleep "$paste_restore_delay_s"
 		return

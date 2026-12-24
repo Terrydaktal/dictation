@@ -178,12 +178,12 @@ def paste_target_details(output: str) -> str:
     if not re.fullmatch(r"[-a-zA-Z0-9_.]{1,128}", target):
         target = "unknown"
     result = f"paste_target_class={target} paste_clipboard_backend={backend} paste_shortcut={shortcut}"
+    restore_trigger = markers.get("clipboard_restore_trigger")
+    if restore_trigger in {"transfer-complete", "timeout", "disabled"}:
+        result += f" clipboard_restore_trigger={restore_trigger}"
     trace_id = markers.get("paste_trace_id", "")
     if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", trace_id):
         result += f" paste_id={trace_id} clipboard_offer_tagged={int(backend == 'copyq')}"
-        restore_trigger = markers.get("clipboard_restore_trigger")
-        if restore_trigger in {"transfer-complete", "timeout"}:
-            result += f" clipboard_restore_trigger={restore_trigger}"
         for key in ("paste_shortcut_sent", "clipboard_restore_begin", "clipboard_restore_finished"):
             value = markers.get(key, "").replace(",", ".")
             if re.fullmatch(r"[0-9]{9,12}\.[0-9]{6}", value):

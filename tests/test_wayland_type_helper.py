@@ -162,6 +162,8 @@ if '--list-types' in args:
         clip_path.write_text(json.dumps(clip))
     if not clip.get('types'):
         sys.exit(1)
+    if os.environ.get('FAKE_COPYQ_HANDOFF'):
+        print('application/x-copyq-owner')
     sys.stdout.write('\n'.join(clip['types']) + '\n')
     sys.exit(0)
 
@@ -172,6 +174,19 @@ if '--type' in args:
     idx = args.index('--type')
     if idx + 1 < len(args):
         req_type = args[idx + 1]
+if os.environ.get('FAKE_COPYQ_HANDOFF'):
+    with (root / 'reads.log').open('a') as log:
+        if req_type == 'application/x-copyq-owner':
+            if not clip.get('handoff'):
+                print('copyq <Server-123>/4')
+                log.write('server\n')
+                clip['handoff'] = True
+                clip_path.write_text(json.dumps(clip))
+            else:
+                print('copyq <cmd/provideClipboard-456>/1')
+                log.write('provider\n')
+            sys.exit(0)
+        log.write('text\n')
 if req_type and req_type not in clip.get('types', []):
     sys.exit(1)
 sys.stdout.write(clip.get('text', ''))
@@ -215,6 +230,7 @@ class WaylandPasteHelperTests(unittest.TestCase):
             "FAKE_COPYQ_STUCK_IMAGE",
             "FAKE_COPYQ_RACE_FIRST",
             "FAKE_COPYQ_DELAY_POLLS",
+            "FAKE_COPYQ_HANDOFF",
             "FAKE_WL_COPY_FAIL",
             "FAKE_WL_PASTE_TEXT",
             "FAKE_ACTIVE_CLASS",
@@ -271,6 +287,16 @@ class WaylandPasteHelperTests(unittest.TestCase):
 
                 keys = [c["args"] for c in self.commands() if c["args"][0] == "key"]
                 self.assertIn(["key", "--key-delay", "0", "29:1", "47:1", "47:0", "29:0"], keys)
+
+    def test_waits_for_copyq_provider_even_when_server_text_already_matches(self):
+        self.env.update(FAKE_COPYQ_HANDOFF="1", ASSISTANT_PASTE_READY_RETRY_MS="1000",
+                        ASSISTANT_PASTE_READY_TIMEOUT_MS="1000")
+        result = self.run_helper("Already readable during handoff")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "reads.log").read_text().splitlines(),
+                         ["server", "provider", "text"])
+        self.assertEqual(len(self.copyq_calls()), 2)  # One publish and one restore.
+        self.assertEqual(sum("47:1" in c["args"] for c in self.commands()), 1)
 
     def test_shift_ctrl_v_terminals_receive_ctrl_shift_v(self):
         self.env["FAKE_ACTIVE_CLASS"] = "kitty"

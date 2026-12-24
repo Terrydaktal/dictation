@@ -119,14 +119,14 @@ class DesktopDeliveryReportTests(unittest.TestCase):
     def test_clipboard_paste_reports_target_and_shortcut(self):
         diagnostics = transcribe_and_type.paste_target_details(
             "paste_shortcut_sent=1.5\npaste_target_class=TelegramDesktop\n"
-            "paste_clipboard_backend=copyq\npaste_shortcut=ctrl_v\n"
+            "paste_clipboard_backend=copyq\npaste_shortcut=ctrl_v\nclipboard_restore_trigger=timeout\n"
         )
         exit_code, _, report = self.run_client(paste_result=(65, True, "", (24, 41), diagnostics))
         self.assertEqual(exit_code, 0)
         report.assert_called_once_with(
             "complete", "total_ms=-1 client_paste_shortcut_sent_ms=24 "
             "client_clipboard_restore_ms=41 paste_target_class=TelegramDesktop "
-            "paste_clipboard_backend=copyq paste_shortcut=ctrl_v",
+            "paste_clipboard_backend=copyq paste_shortcut=ctrl_v clipboard_restore_trigger=timeout",
         )
 
     def test_modifier_refusal_reports_refused(self):
