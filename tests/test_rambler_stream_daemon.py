@@ -2,10 +2,12 @@ import importlib.util
 import os
 from pathlib import Path
 import queue
+import shutil
 import tempfile
 import threading
 import unittest
 from unittest import mock
+import wave
 
 DAEMON_PATH = Path(__file__).resolve().parent.parent / "rambler" / "stream-daemon.py"
 SPEC = importlib.util.spec_from_file_location("rambler_stream_daemon", DAEMON_PATH)
@@ -67,6 +69,81 @@ def _make_stub_segment():
 
 
 class RamblerStreamDaemonTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required for Opus encoding")
+    def test_handoff_encodes_a_wav_and_finishes_a_buffered_rambler_request(self):
+        class Client:
+            def stream(self, method, url, headers, content):
+                self.request = list(content)
+                return _FakeResponse(trailers={"grpc-status": "0"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "recording-001.wav"
+            with wave.open(str(source), "wb") as wav:
+                wav.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
+                wav.writeframes(bytes(32_000))
+            client = Client()
+            pool = mock.Mock()
+            pool.get.return_value = client
+            with mock.patch.object(daemon_mod.s3, "load_s3_headers", return_value={}):
+                self.assertEqual(daemon_mod.transcribe_wav_file(source, pool), "")
+            self.assertIn(b"OggS", b"".join(client.request[1:-1]))
+            self.assertEqual(client.request[-1], daemon_mod.s3._grpc_frame(daemon_mod.s3.end_request()))
+
+    def test_handoff_replays_every_wav_frame_across_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "recording-001.wav"
+            pcm = bytes(range(200)) * 4  # 400 frames, with two 160-frame segments and a short tail.
+            with wave.open(str(source), "wb") as wav:
+                wav.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
+                wav.writeframes(pcm)
+            segments = []
+
+            class Segment:
+                def __init__(self, index, pool, *, buffered):
+                    self.buffered = buffered
+                    self.audio = bytearray()
+                    self.error = None
+                    self.text = f"part {index}"
+                    segments.append(self)
+
+                def write_pcm(self, chunk):
+                    self.audio.extend(chunk)
+
+                def close_input(self):
+                    self.closed = True
+
+                def wait_done(self):
+                    return self.closed
+
+            with (
+                mock.patch.object(daemon_mod, "SEGMENT_HARD_S", 0.01),
+                mock.patch.object(daemon_mod, "S3Segment", Segment),
+            ):
+                self.assertEqual(daemon_mod.transcribe_wav_file(source, mock.sentinel.pool), "part 0 part 1 part 2")
+            self.assertEqual([len(segment.audio) for segment in segments], [320, 320, 160])
+            self.assertEqual(b"".join(segment.audio for segment in segments), pcm)
+            self.assertTrue(all(segment.buffered for segment in segments))
+
+    def test_failed_handoff_keeps_the_audio_without_whisper_fallback_or_paste(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "recording-001.wav"
+            source.write_bytes(b"complete audio")
+            with (
+                mock.patch.object(daemon_mod, "STATE_ROOT", root),
+                mock.patch.object(daemon_mod, "FAILED_DIR", root / "failed"),
+                mock.patch.object(daemon_mod, "LOG_PATH", root / "dictation.log"),
+                mock.patch.object(daemon_mod, "ClientPool"),
+                mock.patch.object(daemon_mod, "transcribe_wav_file", side_effect=RuntimeError("unavailable")),
+                mock.patch.object(daemon_mod, "transcribe_via_whisper") as whisper,
+                mock.patch.object(daemon_mod, "type_text") as paste,
+            ):
+                self.assertEqual(daemon_mod.transcribe_handoff(source), 1)
+                whisper.assert_not_called()
+                paste.assert_not_called()
+            self.assertFalse(source.exists())
+            self.assertEqual((root / "failed" / source.name).read_bytes(), b"complete audio")
+
     def test_extract_grpc_status_prefers_trailers_and_handles_bytes(self):
         status, msg = daemon_mod.extract_grpc_status(
             headers={"content-type": "application/grpc"},

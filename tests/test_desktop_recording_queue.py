@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ from pathlib import Path
 def stop(*_):
     if os.environ.get('FAKE_FLUSH_ON_STOP'):
         with open(sys.argv[-1], 'ab', buffering=0) as output:
-            output.write(b'\x00' * 1600)
+            output.write(b'\x01\x00' * 800)
     if os.environ.get('FAKE_HOLD_STOP'):
         root = Path(os.environ['FAKE_ROOT'])
         (root / 'recorder-stopping').touch()
@@ -61,6 +62,11 @@ import sys
 from pathlib import Path
 
 root = Path(os.environ['FAKE_ROOT'])
+if '--transcribe-file' in sys.argv:
+    audio = Path(sys.argv[-1])
+    (root / 'rambler-capture.wav').write_bytes(audio.read_bytes())
+    (root / 'rambler-uploads').write_text(str(audio) + '\n')
+    sys.exit(0)
 client_script = sys.argv[sys.argv.index('python') + 1]
 client = runpy.run_path(client_script)
 
@@ -153,9 +159,9 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.output.close()
         self.temp.cleanup()
 
-    def launch(self, script):
+    def launch(self, script, *, backend="whisper"):
         proc = subprocess.Popen(
-            [str(ROOT / "whisper" / script)],
+            [str(ROOT / backend / script)],
             env=self.env,
             stdin=subprocess.DEVNULL,
             stdout=self.output,
@@ -461,6 +467,49 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.assertEqual(stopping.wait(timeout=2), 0)
         self.wait_for(lambda: not audio.exists())
         self.assertEqual(self.lines("served"), [audio.name])
+
+    def test_minus_stops_whisper_and_routes_the_full_finalized_wav_to_rambler(self):
+        self.env["FAKE_HOLD_STOP"] = "1"
+        self.env["FAKE_FLUSH_ON_STOP"] = "1"
+        (self.root / "server-ready").touch()
+        audio = self.start_recording()
+        stopping = self.launch("toggle.sh", backend="rambler")
+        self.wait_for(lambda: (self.root / "recorder-stopping").exists())
+        self.assertFalse((self.root / "rambler-uploads").exists())
+        self.assertEqual(self.lines("attempts"), [])
+        expected_audio = audio.read_bytes()
+
+        (self.root / "allow-stop").touch()
+        self.assertEqual(stopping.wait(timeout=2), 0)
+        self.wait_for(lambda: (self.root / "rambler-uploads").is_file())
+        target = self.root / "state" / "rambler-desktop-dictation" / "pending" / audio.name
+        self.assertEqual(self.lines("rambler-uploads"), [str(target)])
+        self.assertEqual((self.root / "rambler-capture.wav").read_bytes(), expected_audio)
+        self.assertTrue(expected_audio.endswith(b"\x01\x00" * 800))
+        self.assertFalse(audio.exists())
+        self.assertFalse((self.runtime / "current-audio-path").exists())
+        self.assertEqual(len(self.lines("recorder-commands")), 1)
+
+        next_clip = self.add_completed("recording-next.wav")
+        self.launch("queue-worker.sh")
+        self.wait_for(lambda: not next_clip.exists())
+        self.assertEqual(self.lines("served"), [next_clip.name])
+
+    def test_minus_without_an_active_whisper_recording_toggles_live_rambler(self):
+        socat = self.bin / "socat"
+        socat.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\nfrom pathlib import Path\n"
+            "(Path(os.environ['FAKE_ROOT']) / 'rambler-command').write_text(sys.stdin.read())\n"
+        )
+        socat.chmod(0o755)
+        sock = self.runtime.parent / "rambler-desktop-dictation" / "control.sock"
+        sock.parent.mkdir()
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sock))
+            self.assertEqual(self.launch("toggle.sh", backend="rambler").wait(timeout=2), 0)
+        self.assertEqual(self.lines("rambler-command"), ["toggle"])
+        self.assertEqual(self.lines("rambler-uploads"), [])
 
     def test_idle_worker_can_be_woken_for_a_new_completed_recording(self):
         (self.root / "server-ready").touch()

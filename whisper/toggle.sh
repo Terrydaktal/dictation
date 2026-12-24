@@ -6,6 +6,7 @@ script_dir="$(cd -- "$(dirname -- "$script_path")" && pwd)"
 runtime_root="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/assistant-desktop-dictation"
 state_root="${XDG_STATE_HOME:-$HOME/.local/state}/assistant-desktop-dictation"
 queue_dir="$state_root/queue"
+rambler_pending_dir="${XDG_STATE_HOME:-$HOME/.local/state}/rambler-desktop-dictation/pending"
 pid_file="$runtime_root/recorder.pid"
 current_file="$runtime_root/current-audio-path"
 recording_started_file="$runtime_root/current-recording-started-ms"
@@ -19,6 +20,12 @@ pipewire_startup_timeout_ms="${ASSISTANT_PIPEWIRE_STARTUP_TIMEOUT_MS:-3000}"
 configured_alsa_device="${ASSISTANT_ALSA_DEVICE:-}"
 recording_tail_ms="${ASSISTANT_RECORDING_TAIL_MS:-220}"
 recording_ready_cue="${ASSISTANT_RECORDING_READY_CUE:-1}"
+destination="whisper"
+case "${1:-}" in
+"") ;;
+--stop-for-rambler) destination="rambler" ;;
+*) exit 2 ;;
+esac
 
 mkdir -p "$queue_dir" "$runtime_root"
 exec 9>"$toggle_lock"
@@ -260,6 +267,7 @@ write_recording_metadata() {
 
 stop_recording() {
 	local pid audio_file recorder_backend recording_started_ms stop_requested_ms recording_ready_ms audio_bytes
+	local handed_off=""
 	local stop_at_ms=0
 	local queued=false
 	stop_requested_ms="$(date '+%s%3N')"
@@ -293,11 +301,22 @@ stop_recording() {
 
 	audio_bytes="$(wav_bytes "$audio_file")"
 	if ((audio_bytes > 44)); then
-		recording_ready_ms="$(date '+%s%3N')"
-		write_recording_metadata \
-			"$audio_file" "$recording_started_ms" "$stop_requested_ms" "$recording_ready_ms"
-		log "Queued completed recording backend=$recorder_backend file=$audio_file bytes=$audio_bytes"
-		queued=true
+		if [[ "$destination" == "rambler" ]]; then
+			handed_off="$rambler_pending_dir/${audio_file##*/}"
+			# The Whisper worker must never see the WAV as complete in its own queue.
+			if ! mv -T -- "$audio_file" "$handed_off"; then
+				log "ERROR: Rambler handoff failed; kept recording at $audio_file"
+				exec 8>&-
+				return 1
+			fi
+			log "Handed off completed recording to Rambler backend=$recorder_backend file=$handed_off bytes=$audio_bytes"
+		else
+			recording_ready_ms="$(date '+%s%3N')"
+			write_recording_metadata \
+				"$audio_file" "$recording_started_ms" "$stop_requested_ms" "$recording_ready_ms"
+			log "Queued completed recording backend=$recorder_backend file=$audio_file bytes=$audio_bytes"
+			queued=true
+		fi
 	else
 		log "ERROR: discarding invalid recording backend=$recorder_backend file=$audio_file bytes=$audio_bytes (WAV header only or empty)"
 		/usr/bin/rm -f -- "$audio_file" "${audio_file%.wav}.json"
@@ -306,7 +325,9 @@ stop_recording() {
 	/usr/bin/rm -f "$pid_file" "$current_file" "$recording_started_file" \
 		"$recorder_backend_file" "$recorder_health_pid_file"
 	exec 8>&-
-	if [[ "$queued" == true ]]; then
+	if [[ -n "$handed_off" ]]; then
+		printf '%s\n' "$handed_off"
+	elif [[ "$queued" == true ]]; then
 		start_worker
 	fi
 }
@@ -369,7 +390,15 @@ start_recording() {
 }
 
 if [[ -f "$pid_file" && -f "$current_file" ]]; then
+	if [[ "$destination" == "rambler" ]]; then
+		(
+			umask 077
+			mkdir -p -- "$rambler_pending_dir"
+		)
+	fi
 	stop_recording
+elif [[ "$destination" == "rambler" ]]; then
+	exit 3 # No active Whisper capture. Let the minus shortcut toggle Rambler normally.
 else
 	/usr/bin/rm -f "$pid_file" "$current_file" "$recording_started_file" \
 		"$recorder_backend_file" "$recorder_health_pid_file"

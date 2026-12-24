@@ -279,11 +279,12 @@ def extract_grpc_status(headers, trailers=None) -> tuple[str, str]:
 
 
 class S3Segment:
-    """One live ffmpeg + S3Bidi streaming segment (<= ~3-4 minutes)."""
+    """One ffmpeg + S3Bidi segment, live or encoded before upload."""
 
-    def __init__(self, index: int, pool: ClientPool) -> None:
+    def __init__(self, index: int, pool: ClientPool, *, buffered: bool = False) -> None:
         self.index = index
         self._pool = pool
+        self._buffered = buffered
         self.started_monotonic = time.monotonic()
         self.pcm_bytes = 0
         self.ogg_bytes = 0
@@ -330,10 +331,10 @@ class S3Segment:
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
         )
         threading.Thread(target=self._drain_ogg_loop, daemon=True).start()
-        threading.Thread(target=self._run_s3_loop, daemon=True).start()
+        upload = self._upload_buffered_file if buffered else self._run_s3_loop
+        threading.Thread(target=upload, daemon=True).start()
 
     def write_pcm(self, data: bytes) -> None:
         if self._closed_input.is_set() or self._ffmpeg.stdin is None:
@@ -381,8 +382,10 @@ class S3Segment:
                     break
                 self.ogg_bytes += len(chunk)
                 self._ogg_backup.append(chunk)
-                self._ogg_q.put(chunk)
+                if not self._buffered:
+                    self._ogg_q.put(chunk)
         finally:
+            self._ffmpeg.stdout.close()
             self.flushed_ms = round(time.time() * 1000)
             self._ogg_q.put(None)
             self._encoder_done.set()
@@ -400,6 +403,19 @@ class S3Segment:
             if chunk is None:
                 break
             yield chunk
+
+    def _upload_buffered_file(self) -> None:
+        try:
+            if not self._encoder_done.wait(timeout=120):
+                raise TimeoutError("Timed out encoding the completed recording")
+            if self._ffmpeg.wait(timeout=5) != 0 or not self._ogg_backup:
+                raise RuntimeError("Could not encode the completed recording to Opus")
+            self.text = self._stream_chunks_once(self._pool.get(), self._ogg_backup, mode="buffered-file")
+        except Exception as exc:  # noqa: BLE001
+            self.error = str(exc)
+        finally:
+            self.finished_ms = round(time.time() * 1000)
+            self._done.set()
 
     def _stream_chunks_once(
         self,
@@ -487,11 +503,12 @@ class S3Segment:
             "finalsIn": finals_in,
             "grpcStatus": grpc_status,
         }
-        if grpc_status and grpc_status != "0" and not text:
+        strict = mode == "buffered-file"
+        if grpc_status and grpc_status != "0" and (strict or not text):
             raise RuntimeError(
                 f"S3Bidi gRPC status {grpc_status}: {grpc_msg}" if grpc_msg else f"S3Bidi gRPC status {grpc_status}"
             )
-        if mode == "live" and not end_request_sent[0] and not text:
+        if not end_request_sent[0] and (strict or (mode == "live" and not text)):
             raise RuntimeError(
                 f"S3Bidi closed response before end_of_data (framesIn={frames_in}, grpcStatus={grpc_status or 'none'})"
             )
@@ -560,6 +577,72 @@ class S3Segment:
         finally:
             self.finished_ms = round(time.time() * 1000)
             self._done.set()
+
+
+def transcribe_wav_file(wav_path: Path, pool: ClientPool) -> str:
+    """Replay every frame of a finalized capture, with bounded S3 segments."""
+    max_frames = int(SAMPLE_RATE * SEGMENT_HARD_S)
+    if max_frames <= 0:
+        raise ValueError("RAMBLER_SEGMENT_HARD_S must be positive")
+    parts = []
+    with wave.open(str(wav_path), "rb") as wav:
+        if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (SAMPLE_RATE, 1, 2):
+            raise ValueError("Rambler requires a 16 kHz mono 16-bit PCM WAV")
+        frames_left = wav.getnframes()
+        index = 0
+        while frames_left:
+            segment = S3Segment(index, pool, buffered=True)
+            segment_frames = min(frames_left, max_frames)
+            frames_left -= segment_frames
+            try:
+                while segment_frames:
+                    count = min(segment_frames, PCM_CHUNK_BYTES // 2)
+                    chunk = wav.readframes(count)
+                    if len(chunk) != count * 2:
+                        raise ValueError("Recording ended before the final WAV frame")
+                    segment.write_pcm(chunk)
+                    segment_frames -= count
+            finally:
+                segment.close_input()
+            if not segment.wait_done() or segment.error:
+                raise RuntimeError(segment.error or f"Rambler segment {index} timed out")
+            if segment.text:
+                parts.append(segment.text)
+            index += 1
+    return " ".join(parts)
+
+
+def preserve_failed_wav(wav_path: Path) -> Path:
+    dest = FAILED_DIR / wav_path.name
+    try:
+        FAILED_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if wav_path != dest:
+            shutil.move(str(wav_path), str(dest))
+        return dest
+    except OSError as exc:
+        log(f"WARNING: could not preserve failed WAV {wav_path}: {exc}")
+        return wav_path
+
+
+def transcribe_handoff(wav_path: Path) -> int:
+    STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log(f"Starting Rambler transcription of completed recording file={wav_path}")
+    try:
+        text = transcribe_wav_file(wav_path, ClientPool())
+        if text:
+            _, inserted, reason = type_text(text)
+            if not inserted:
+                log(f"Rambler paste refused ({reason}); preserved audio at {preserve_failed_wav(wav_path)}")
+                return 1
+    except Exception as exc:  # noqa: BLE001
+        log(f"ERROR: Rambler handoff failed ({exc}); preserved audio at {preserve_failed_wav(wav_path)}")
+        return 1
+    try:
+        archive_recording(wav_path, "rambler")
+    except OSError as exc:
+        log(f"WARNING: could not archive {wav_path} ({exc})")
+    log(f"Rambler handoff finished text={text!r}")
+    return 0
 
 
 class LiveSession:
@@ -740,13 +823,7 @@ class LiveSession:
     def _preserve_failed_wav(self) -> Path | None:
         if not self._wav_path.exists():
             return None
-        dest = FAILED_DIR / self._wav_path.name
-        try:
-            shutil.move(str(self._wav_path), str(dest))
-            return dest
-        except OSError as exc:
-            log(f"WARNING: could not preserve failed WAV {self._wav_path}: {exc}")
-            return self._wav_path
+        return preserve_failed_wav(self._wav_path)
 
     def _archive_wav(self) -> None:
         try:
@@ -1016,4 +1093,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--transcribe-file":
+        raise SystemExit(transcribe_handoff(Path(sys.argv[2])))
     raise SystemExit(main())
