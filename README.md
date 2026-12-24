@@ -49,7 +49,7 @@ dictation/
 
 ### Recording, PipeWire Latency & Direct-ALSA Fallback
 - First press starts a uniquely named 16 kHz mono PCM16 WAV capture; second press stops and queues it. Recording controls remain completely independent of network uploads and retries.
-- A silent `Recording ready` notification means microphone samples have reached the WAV. Disable it with `ASSISTANT_RECORDING_READY_CUE=0`. There is no recording before the first press.
+- A silent `Recording ready` indicator appears when samples reach the WAV. KDE uses Plasma's on-screen display; other desktops or missing OSD services use a notification. The background cue logs `first_audio_observed_ms` from recorder startup to the first poll that sees samples, including polling delay, not the exact microphone latency. Disable the cue and its log with `ASSISTANT_RECORDING_READY_CUE=0`. There is no recording before the first press.
 - Stop retains 220 ms of real microphone audio after the press before finalizing an active WAV. Use `ASSISTANT_RECORDING_TAIL_MS=0` for immediate Stop, or set another value up to 1000 ms. An input that hasn't written samples yet can still be stopped immediately.
 - PipeWire is invoked with `--latency 10ms` to reduce capture buffering without keeping the mic open between recordings or pinning the global graph quantum. The [microphone startup audit](docs/desktop-recording-startup.md) measured a median of **22 ms** from toggle launch to first WAV samples (vs **31 ms** with automatic buffering).
   - Override with `ASSISTANT_PIPEWIRE_LATENCY_MS` (`1`–`1000`, or `0` for automatic buffering).

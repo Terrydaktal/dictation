@@ -98,6 +98,17 @@ with (Path(os.environ['FAKE_ROOT']) / 'ready-cues').open('a') as output:
     output.write(json.dumps(sys.argv[1:]) + '\n')
 """
 
+OSD = r"""
+import json
+import os
+import sys
+from pathlib import Path
+if os.environ.get("FAKE_OSD_FAIL"):
+    sys.exit(1)
+with (Path(os.environ["FAKE_ROOT"]) / "ready-cues").open("a") as output:
+    output.write(json.dumps(sys.argv[1:]) + "\n")
+"""
+
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "Linux flock required")
 class DesktopRecordingQueueTests(unittest.TestCase):
@@ -124,6 +135,7 @@ class DesktopRecordingQueueTests(unittest.TestCase):
             "ASSISTANT_PIPEWIRE_STARTUP_TIMEOUT_MS": "700",
             "ASSISTANT_ALSA_DEVICE": "plughw:fake,0",
             "ASSISTANT_RECORDING_READY_CUE": "0",
+            "XDG_CURRENT_DESKTOP": "KDE",
         }
         self.env.pop("FAKE_EMPTY_PIPEWIRE", None)
         self.env.pop("FAKE_HOLD_STOP", None)
@@ -133,7 +145,8 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.env.pop("FAKE_FLUSH_ON_STOP", None)
         self.env.pop("ASSISTANT_PIPEWIRE_LATENCY_MS", None)
         self.env.pop("ASSISTANT_RECORDING_TAIL_MS", None)
-        for name, program in (("pw-record", RECORDER), ("arecord", RECORDER), ("uv", CLIENT), ("notify-send", NOTIFY)):
+        for name, program in (("pw-record", RECORDER), ("arecord", RECORDER), ("uv", CLIENT),
+                              ("notify-send", NOTIFY), ("busctl", OSD)):
             path = self.bin / name
             path.write_text(f"#!{sys.executable}\n" + program)
             path.chmod(0o755)
@@ -284,7 +297,8 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.assertGreaterEqual(audio.stat().st_size - size_before_stop, 8 * 1600)
 
     def test_ready_cue_waits_for_samples_and_is_silent(self):
-        self.env.update(ASSISTANT_RECORDING_READY_CUE="1", FAKE_PIPEWIRE_START_DELAY="0.25")
+        self.env.update(ASSISTANT_RECORDING_READY_CUE="1", FAKE_PIPEWIRE_START_DELAY="0.25",
+                        FAKE_OSD_FAIL="1")
         self.toggle()
         path = Path((self.runtime / "current-audio-path").read_text().strip())
         self.wait_for(path.exists)
@@ -294,6 +308,20 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         args = json.loads(self.lines("ready-cues")[0])
         self.assertIn("--hint=boolean:suppress-sound:true", args)
         self.assertIn("Recording ready", args)
+        self.toggle()
+
+    def test_plasma_ready_cue_logs_sample_observation_and_skips_notification(self):
+        self.env.update(ASSISTANT_RECORDING_READY_CUE="1", FAKE_PIPEWIRE_START_DELAY="0.12")
+        self.toggle()
+        log = self.queue.parent / "dictation.log"
+        self.wait_for(lambda: "cue=plasma-osd" in log.read_text())
+        cues = self.lines("ready-cues")
+        self.assertEqual(len(cues), 1)
+        self.assertEqual(json.loads(cues[0])[-4:], [
+            "showText", "ss", "audio-input-microphone", "Recording ready",
+        ])
+        delay = log.read_text().split("first_audio_observed_ms=")[1].split()[0]
+        self.assertGreaterEqual(int(delay), 120)
         self.toggle()
 
     def test_direct_alsa_fallback_does_not_inherit_action_lock(self):

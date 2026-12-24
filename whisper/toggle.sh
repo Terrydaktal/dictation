@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
-script_dir="$(cd -- "$(dirname -- "$script_path")" && pwd)"
+script_path="${BASH_SOURCE[0]}"
+if [[ "$script_path" != /* || -L "$script_path" ]]; then
+	script_path="$(readlink -f -- "$script_path")"
+fi
+script_dir="${script_path%/*}"
 runtime_root="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/assistant-desktop-dictation"
 state_root="${XDG_STATE_HOME:-$HOME/.local/state}/assistant-desktop-dictation"
 queue_dir="$state_root/queue"
@@ -27,12 +30,15 @@ case "${1:-}" in
 *) exit 2 ;;
 esac
 
-mkdir -p "$queue_dir" "$runtime_root"
+if [[ ! -d "$queue_dir" || ! -d "$runtime_root" ]]; then
+	mkdir -p "$queue_dir" "$runtime_root"
+fi
 exec 9>"$toggle_lock"
 flock -x 9
 
 log() {
-	printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S.%3N')" "$*" >>"$log_file"
+	local now="$EPOCHREALTIME"
+	printf '%(%Y-%m-%d %H:%M:%S)T.%s - %s\n' "${now%[.,]*}" "${now: -6:3}" "$*" >>"$log_file"
 }
 
 start_worker() {
@@ -336,8 +342,11 @@ start_recording() {
 	local audio_file pid recorder_backend recording_started_ms
 	local pipewire_latency_ms="${ASSISTANT_PIPEWIRE_LATENCY_MS:-10}"
 	local -a pipewire_latency_args=()
-	audio_file="$queue_dir/recording-$(date '+%Y%m%d-%H%M%S-%N').wav"
-	recording_started_ms="$(date '+%s%3N')"
+	# Use a single Bash clock read instead of forking date twice before capture.
+	local now="$EPOCHREALTIME" stamp
+	printf -v stamp '%(%Y%m%d-%H%M%S)T' "${now%[.,]*}"
+	audio_file="$queue_dir/recording-$stamp-${now: -6}000.wav"
+	recording_started_ms="${now%[.,]*}${now: -6:3}"
 	printf '%s\n' "$audio_file" >"$current_file"
 
 	if command -v pw-record >/dev/null 2>&1; then
@@ -382,8 +391,8 @@ start_recording() {
 		monitor_pipewire_startup "$audio_file" "$pid" >/dev/null 2>&1 8>&- 9>&- &
 		printf '%s\n' "$!" >"$recorder_health_pid_file"
 	fi
-	if [[ "$recording_ready_cue" == 1 ]] && command -v notify-send >/dev/null && command -v python3 >/dev/null; then
-		python3 -S "$script_dir/recording-ready.py" "$audio_file" "$current_file" \
+	if [[ "$recording_ready_cue" == 1 ]] && command -v python3 >/dev/null; then
+		python3 -S "$script_dir/recording-ready.py" "$audio_file" "$current_file" "$recording_started_ms" \
 			>>"$log_file" 2>&1 8>&- 9>&- &
 	fi
 	start_worker
@@ -400,7 +409,10 @@ if [[ -f "$pid_file" && -f "$current_file" ]]; then
 elif [[ "$destination" == "rambler" ]]; then
 	exit 3 # No active Whisper capture. Let the minus shortcut toggle Rambler normally.
 else
-	/usr/bin/rm -f "$pid_file" "$current_file" "$recording_started_file" \
-		"$recorder_backend_file" "$recorder_health_pid_file"
+	if [[ -e "$pid_file" || -e "$current_file" || -e "$recording_started_file" ||
+		-e "$recorder_backend_file" || -e "$recorder_health_pid_file" ]]; then
+		/usr/bin/rm -f "$pid_file" "$current_file" "$recording_started_file" \
+			"$recorder_backend_file" "$recorder_health_pid_file"
+	fi
 	start_recording
 fi
