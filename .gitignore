@@ -6,3 +6,5 @@ __pycache__/
 .tmp/
 .env
 rambler.env
+whisper.key
+whisper.auth

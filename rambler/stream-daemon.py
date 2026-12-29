@@ -49,6 +49,7 @@ sys.path.insert(0, str(RAMBLER_DIR.parent))
 import httpx  # noqa: E402
 import s3  # noqa: E402
 from recording_history import WAV_HEADER_BYTES, archive_recording  # noqa: E402
+from whisper_auth import open_whisper  # noqa: E402
 
 RUNTIME_ROOT = Path(
     os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -226,7 +227,7 @@ def transcribe_via_whisper(wav_path: Path) -> str:
         headers={"Content-Type": "application/octet-stream"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with open_whisper(req, timeout=120) as resp:
         payload = json.load(resp)
     return str(payload.get("text", "")).strip()
 
@@ -641,7 +642,7 @@ def transcribe_handoff(wav_path: Path) -> int:
         archive_recording(wav_path, "rambler")
     except OSError as exc:
         log(f"WARNING: could not archive {wav_path} ({exc})")
-    log(f"Rambler handoff finished text={text!r}")
+    log("Rambler handoff finished")
     return 0
 
 
@@ -926,7 +927,7 @@ class LiveSession:
                     used_whisper_fallback = True
                     log(
                         f"Recovered failed Rambler session via local Whisper fallback "
-                        f"whisper_ms={round((time.monotonic() - w0) * 1000)} text={text!r}"
+                        f"whisper_ms={round((time.monotonic() - w0) * 1000)}"
                     )
                 except Exception as wexc:  # noqa: BLE001
                     saved = self._preserve_failed_wav()
@@ -957,8 +958,7 @@ class LiveSession:
             f"ep_end_ms={st.get('epEndMs', -1)} first_final_ms={st.get('firstFinalMs', -1)} "
             f"frames_in={st.get('framesIn', 0)} finals_in={st.get('finalsIn', 0)} "
             f"grpc_status={st.get('grpcStatus', '')!r} "
-            f"retry={used_retry} whisper_fallback={used_whisper_fallback} "
-            f"text={text!r}"
+            f"retry={used_retry} whisper_fallback={used_whisper_fallback}"
         )
 
         if not text:

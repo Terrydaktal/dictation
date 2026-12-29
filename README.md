@@ -98,6 +98,7 @@ dictation/
    kbuildsycoca6 --noincremental
    ```
 4. Bind `Desktop Dictation Toggle` to `Num++` and `Rambler Dictation Toggle` to `Num+-` in KDE Shortcuts.
+   For local Whisper, follow the transcription server's desktop authentication setup. `whisper_auth.py` reads the owner-only file `~/.config/transcription-server/whisper.key` for uploads, delivery reports and Rambler's local Whisper fallback. It sends the credential only to HTTP loopback addresses on port 5001. Keep the file outside the repository. Dictation logs record timing and status without the transcript.
 5. For Whisper (`Num++`), start `whisper_service.py` from `~/Dev/transcription-server` (`127.0.0.1:5001`) — or record offline and let the queue drain automatically when the server starts. For Rambler (`Num+-`), pressing `Num+-` auto-starts `rambler/stream-daemon.py`.
 
 ---

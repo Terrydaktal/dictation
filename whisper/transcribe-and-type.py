@@ -15,6 +15,7 @@ import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from recording_history import WAV_HEADER_BYTES, archive_recording  # noqa: E402
+from whisper_auth import open_whisper  # noqa: E402
 
 
 WHISPER_SERVER_URL = os.environ.get(
@@ -45,7 +46,7 @@ def report_delivery(status: str, details: str) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=5):
+        with open_whisper(request, timeout=5):
             pass
     except Exception as exc:
         log(f"Could not report desktop delivery status {status!r}: {exc}", error=True)
@@ -130,11 +131,10 @@ def transcribe(audio_path: Path) -> tuple[str, dict[str, int], int]:
     )
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with open_whisper(request, timeout=120) as response:
             payload = json.load(response)
     except urllib.error.HTTPError as exc:
-        details = exc.read().decode(errors="replace")
-        raise RuntimeError(f"Whisper server returned HTTP {exc.code}: {details}") from exc
+        raise RuntimeError(f"Whisper server returned HTTP {exc.code}") from exc
     elapsed_ms = round((time.monotonic() - started) * 1000)
     text = str(payload.get("text", "")).strip()
     timings = {
@@ -163,7 +163,7 @@ def transcribe(audio_path: Path) -> tuple[str, dict[str, int], int]:
         f"client_queue_wait_ms={queue_wait_ms} "
         f"client_file_read_ms={file_read_ms} "
         f"client_stop_to_upload_ms={stop_to_upload_ms} "
-        f"whisper_round_trip_ms={elapsed_ms} text={text!r}"
+        f"whisper_round_trip_ms={elapsed_ms}"
     )
     return text, timings, stop_requested_ms
 

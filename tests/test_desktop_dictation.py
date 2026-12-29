@@ -17,6 +17,7 @@ SPEC = importlib.util.spec_from_file_location("transcribe_and_type", MODULE_PATH
 transcribe_and_type = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(transcribe_and_type)
+import whisper_auth  # noqa: E402
 
 
 class DeliveryTimingFormatTests(unittest.TestCase):
@@ -68,6 +69,25 @@ class DeliveryTimingFormatTests(unittest.TestCase):
 
 
 class DesktopDeliveryReportTests(unittest.TestCase):
+    def setUp(self):
+        key = Path(self.enterContext(tempfile.TemporaryDirectory())) / "whisper.key"
+        key.write_text("a" * 64 + "\n")
+        self.enterContext(patch.object(whisper_auth, "KEY_PATH", key))
+
+    def test_delivery_auth_uses_private_file_and_does_not_forward_on_redirect(self):
+        with patch.object(whisper_auth._direct, "open", return_value=io.BytesIO()) as send:
+            transcribe_and_type.report_delivery("complete", "total_ms=5")
+        request = send.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer " + "a" * 64)
+        self.assertNotIn("Authorization", request.headers)
+
+    def test_custom_server_never_receives_desktop_key(self):
+        request = whisper_auth.urllib.request.Request("http://example.com:5001/transcribe_raw")
+        with patch.object(whisper_auth.urllib.request, "urlopen") as send:
+            whisper_auth.open_whisper(request, timeout=1)
+        send.assert_called_once()
+        self.assertFalse(request.has_header("Authorization"))
+
     def test_retry_pads_upload_once_without_modifying_recording(self):
         pcm = b"\x23\x01\xff\x7f" * 8000
         with tempfile.TemporaryDirectory() as directory:
@@ -79,7 +99,7 @@ class DesktopDeliveryReportTests(unittest.TestCase):
             for _ in range(2):
                 response = io.BytesIO(b'{"text":"test"}')
                 with (
-                    patch.object(transcribe_and_type.urllib.request, "urlopen", return_value=response) as send,
+                    patch.object(whisper_auth._direct, "open", return_value=response) as send,
                     patch.object(transcribe_and_type, "log"),
                 ):
                     transcribe_and_type.transcribe(audio_path)
@@ -96,15 +116,17 @@ class DesktopDeliveryReportTests(unittest.TestCase):
             response = io.BytesIO(json.dumps({"text": "Test transcript."}).encode())
             with (
                 patch.object(
-                    transcribe_and_type.urllib.request, "urlopen", return_value=response
+                    whisper_auth._direct, "open", return_value=response
                 ) as urlopen,
-                patch.object(transcribe_and_type, "log"),
+                patch.object(transcribe_and_type, "log") as log,
             ):
                 text, _, _ = transcribe_and_type.transcribe(audio_path)
+                self.assertNotIn("Test transcript.", str(log.call_args_list))
 
         request = urlopen.call_args.args[0]
         headers = {key.lower(): value for key, value in request.header_items()}
         self.assertEqual(headers["x-client-delivery-report"], "desktop")
+        self.assertEqual(headers["authorization"], "Bearer " + "a" * 64)
         self.assertEqual(request.data, b"audio")
         self.assertEqual(text, "Test transcript.")
 
