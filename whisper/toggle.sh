@@ -27,6 +27,7 @@ destination="whisper"
 case "${1:-}" in
 "") ;;
 --stop-for-rambler) destination="rambler" ;;
+--cancel) destination="cancelled" ;;
 *) exit 2 ;;
 esac
 
@@ -296,7 +297,7 @@ stop_recording() {
 		log "WARNING: invalid ASSISTANT_RECORDING_TAIL_MS='$recording_tail_ms'; using 220ms"
 		recording_tail_ms=220
 	fi
-	if ((recording_tail_ms > 0 && $(wav_bytes "$audio_file") > 44)); then
+	if [[ "$destination" != cancelled ]] && ((recording_tail_ms > 0 && $(wav_bytes "$audio_file") > 44)); then
 		stop_at_ms=$((stop_requested_ms + recording_tail_ms))
 	fi
 	if ! stop_recorder "$pid" "$recorder_backend" "$stop_at_ms"; then
@@ -306,7 +307,18 @@ stop_recording() {
 	fi
 
 	audio_bytes="$(wav_bytes "$audio_file")"
-	if ((audio_bytes > 44)); then
+	if [[ "$destination" == cancelled ]]; then
+		# Make it ineligible for retries even if archiving fails or is interrupted.
+		local cancelled="${audio_file%.wav}.cancelled"
+		if [[ -f "$audio_file" ]]; then
+			mv -T -- "$audio_file" "$cancelled"
+			if ! python3 "$script_dir/../recording_history.py" --cancel-whisper "$cancelled" 2>>"$log_file"; then
+				log "WARNING: could not archive cancelled recording file=$cancelled"
+			fi
+		fi
+		/usr/bin/rm -f -- "${audio_file%.wav}.json"
+		log "Cancelled recording backend=$recorder_backend file=$audio_file"
+	elif ((audio_bytes > 44)); then
 		if [[ "$destination" == "rambler" ]]; then
 			handed_off="$rambler_pending_dir/${audio_file##*/}"
 			# The Whisper worker must never see the WAV as complete in its own queue.
@@ -408,6 +420,8 @@ if [[ -f "$pid_file" && -f "$current_file" ]]; then
 	stop_recording
 elif [[ "$destination" == "rambler" ]]; then
 	exit 3 # No active Whisper capture. Let the minus shortcut toggle Rambler normally.
+elif [[ "$destination" == cancelled ]]; then
+	exit 0
 else
 	if [[ -e "$pid_file" || -e "$current_file" || -e "$recording_started_file" ||
 		-e "$recorder_backend_file" || -e "$recorder_health_pid_file" ]]; then

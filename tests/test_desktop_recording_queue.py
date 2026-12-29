@@ -172,9 +172,9 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.output.close()
         self.temp.cleanup()
 
-    def launch(self, script, *, backend="whisper"):
+    def launch(self, script, *args, backend="whisper"):
         proc = subprocess.Popen(
-            [str(ROOT / backend / script)],
+            [str(ROOT / backend / script), *args],
             env=self.env,
             stdin=subprocess.DEVNULL,
             stdout=self.output,
@@ -522,6 +522,50 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.launch("queue-worker.sh")
         self.wait_for(lambda: not next_clip.exists())
         self.assertEqual(self.lines("served"), [next_clip.name])
+
+    def test_cancel_archives_only_current_clip_and_is_idle_safe(self):
+        queued = self.add_completed("recording-older.wav")
+        audio = self.start_recording()
+        for _ in range(2):
+            self.assertEqual(self.launch("toggle.sh", "--cancel", backend="rambler").wait(timeout=2), 0)
+        self.assertFalse(audio.exists())
+        self.assertFalse(audio.with_suffix(".json").exists())
+        saved = self.queue.parent / "cancelled" / f"{audio.stem}-whisper.wav"
+        self.assertGreater(saved.stat().st_size, 44)
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.queue.parent / "history").exists())
+        self.assertFalse((self.runtime / "current-audio-path").exists())
+        self.assertFalse((self.runtime / "recorder.pid").exists())
+        self.assertTrue(queued.is_file())
+        self.assertEqual(len(self.lines("recorder-commands")), 1)
+        self.assertEqual(self.lines("rambler-uploads"), [])
+        self.assertNotIn(audio.name, self.lines("attempts"))
+        self.assert_action_lock_free()
+
+    def test_cancel_never_queues_audio_when_archive_unavailable(self):
+        (self.queue.parent / "cancelled").touch()
+        audio = self.start_recording()
+        self.assertEqual(self.launch("toggle.sh", "--cancel").wait(timeout=2), 0)
+        self.assertFalse(audio.exists())
+        self.assertTrue(audio.with_suffix(".cancelled").is_file())
+        self.assertNotIn(audio.name, self.lines("attempts"))
+        self.assertFalse((self.runtime / "current-audio-path").exists())
+
+    def test_cancel_sends_only_cancel_to_a_running_daemon(self):
+        sock = self.runtime.parent / "rambler-desktop-dictation" / "control.sock"
+        sock.parent.mkdir()
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sock))
+            listener.listen()
+            listener.settimeout(2)
+            proc = self.launch("toggle.sh", "--cancel", backend="rambler")
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(2)
+                self.assertEqual(conn.recv(256), b"cancel\n")
+                conn.sendall(b"cancelled\n")
+            self.assertEqual(proc.wait(timeout=3), 0)
+        self.assertEqual(self.lines("recorder-commands"), [])
 
     def test_minus_without_an_active_whisper_recording_toggles_live_rambler(self):
         socat = self.bin / "socat"

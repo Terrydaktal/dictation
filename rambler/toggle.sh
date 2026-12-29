@@ -14,22 +14,6 @@ mkdir -p "$runtime_root" "$state_root"
 exec 9>"$toggle_lock"
 flock -x 9
 
-status=0
-handoff="$("$desktop_dir/whisper/toggle.sh" --stop-for-rambler)" || status=$?
-case "$status" in
-0)
-	if [[ -n "$handoff" ]]; then
-		nohup env UV_CACHE_DIR="${UV_CACHE_DIR:-/data/.cache/uv}" \
-			uv run --no-sync --project "$desktop_dir" \
-			python "$script_dir/stream-daemon.py" --transcribe-file "$handoff" \
-			</dev/null >>"$log_file" 2>&1 9>&- &
-	fi
-	exit 0
-	;;
-3) ;; # No active Whisper recording.
-*) exit "$status" ;;
-esac
-
 send_cmd() {
 	local cmd="$1"
 	if [[ ! -S "$sock_path" ]]; then
@@ -73,6 +57,37 @@ start_daemon() {
 		"$(date '+%Y-%m-%d %H:%M:%S.%3N')" >>"$log_file"
 	return 1
 }
+
+if [[ "${1:-}" == --cancel ]]; then
+	"$desktop_dir/whisper/toggle.sh" --cancel
+	# Never start or toggle a daemon when cancelling an idle recording.
+	if [[ -S "$sock_path" ]]; then
+		case "$(send_cmd cancel)" in
+		cancelled | idle) ;;
+		*) exit 1 ;;
+		esac
+	fi
+	exit 0
+fi
+if (($#)); then
+	exit 2
+fi
+
+status=0
+handoff="$("$desktop_dir/whisper/toggle.sh" --stop-for-rambler)" || status=$?
+case "$status" in
+0)
+	if [[ -n "$handoff" ]]; then
+		nohup env UV_CACHE_DIR="${UV_CACHE_DIR:-/data/.cache/uv}" \
+			uv run --no-sync --project "$desktop_dir" \
+			python "$script_dir/stream-daemon.py" --transcribe-file "$handoff" \
+			</dev/null >>"$log_file" 2>&1 9>&- &
+	fi
+	exit 0
+	;;
+3) ;; # No active Whisper recording.
+*) exit "$status" ;;
+esac
 
 if ! send_cmd toggle >/dev/null; then
 	start_daemon

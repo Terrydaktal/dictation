@@ -48,7 +48,7 @@ sys.path.insert(0, str(RAMBLER_DIR.parent))
 
 import httpx  # noqa: E402
 import s3  # noqa: E402
-from recording_history import WAV_HEADER_BYTES, archive_recording  # noqa: E402
+from recording_history import WAV_HEADER_BYTES, archive_cancelled, archive_recording  # noqa: E402
 from whisper_auth import open_whisper  # noqa: E402
 
 RUNTIME_ROOT = Path(
@@ -282,8 +282,10 @@ def extract_grpc_status(headers, trailers=None) -> tuple[str, str]:
 class S3Segment:
     """One ffmpeg + S3Bidi segment, live or encoded before upload."""
 
-    def __init__(self, index: int, pool: ClientPool, *, buffered: bool = False) -> None:
+    def __init__(self, index: int, pool: ClientPool, *, buffered: bool = False,
+                 cancelled: threading.Event | None = None) -> None:
         self.index = index
+        self._cancelled = cancelled or threading.Event()
         self._pool = pool
         self._buffered = buffered
         self.started_monotonic = time.monotonic()
@@ -439,6 +441,8 @@ class S3Segment:
         def gen():
             yield s3._grpc_frame(s3.header_request())
             for chunk in chunks_iter:
+                if self._cancelled.is_set():
+                    break
                 if chunk:
                     if sent_audio_flag is not None:
                         sent_audio_flag[0] = True
@@ -524,6 +528,8 @@ class S3Segment:
                     client, self._live_chunk_iter(), sent_audio, mode="live"
                 )
             except Exception as first_exc:  # noqa: BLE001
+                if self._cancelled.is_set():
+                    return
                 if not sent_audio[0] and not self._closed_input.is_set():
                     log(
                         f"Segment {self.index}: reopening stale HTTP/2 connection ({first_exc})"
@@ -541,7 +547,8 @@ class S3Segment:
                 # captured, retry once with the complete buffered Ogg before accepting empty speech.
                 self._encoder_done.wait(timeout=30.0)
                 if (
-                    self.pcm_bytes > 0
+                    not self._cancelled.is_set()
+                    and self.pcm_bytes > 0
                     and self.max_rms >= (SILENCE_RMS_THRESHOLD / 2.0)
                     and self._ogg_backup
                 ):
@@ -556,13 +563,11 @@ class S3Segment:
                         client, list(self._ogg_backup), mode="buffered"
                     )
         except Exception as exc:  # noqa: BLE001
-            log(
-                f"WARNING: segment {self.index} live S3Bidi failed ({exc}); "
-                "draining segment and retrying buffered audio"
-            )
-            while self._ogg_q.get() is not None:
-                pass
+            # The request may already have consumed the queue's end marker.
             self._encoder_done.wait(timeout=30.0)
+            if self._cancelled.is_set():
+                return
+            log(f"WARNING: segment {self.index} live S3Bidi failed ({exc})")
             if self.pcm_bytes > 0 and self._ogg_backup:
                 self.used_buffered_retry = True
                 client = self._pool.reset(client)
@@ -652,6 +657,7 @@ class LiveSession:
     def __init__(self, pool: ClientPool) -> None:
         self._pool = pool
         self._stop_event = threading.Event()
+        self._cancelled = threading.Event()
         self._proc_lock = threading.Lock()
         self._recorder: subprocess.Popen | None = None
         self._backend = "unknown"
@@ -674,7 +680,7 @@ class LiveSession:
         wf.setframerate(SAMPLE_RATE)
         self._wav_file = wf
 
-        first_seg = S3Segment(0, self._pool)
+        first_seg = S3Segment(0, self._pool, cancelled=self._cancelled)
         self._segments.append(first_seg)
         self._launch_initial_recorder()
         threading.Thread(target=self._pump_and_finalize, daemon=True).start()
@@ -749,6 +755,9 @@ class LiveSession:
             stderr=subprocess.DEVNULL,
         )
         with self._proc_lock:
+            if self._stop_event.is_set():
+                stop_proc(proc, "alsa")
+                return False
             self._recorder = proc
             self._backend = f"alsa:{dev}"
         log(f"Started live streaming recording backend=alsa:{dev} pid={proc.pid}")
@@ -779,16 +788,18 @@ class LiveSession:
         if not self._stop_event.is_set() and not self._first_pcm_event.is_set():
             self._launch_alsa_recorder()
 
-    def stop(self) -> None:
+    def stop(self, *, cancel: bool = False) -> None:
         if self._stop_event.is_set():
             return
+        if cancel:
+            self._cancelled.set()
         self._stop_requested_ms = round(time.time() * 1000)
         self._stop_event.set()
         with self._proc_lock:
             proc = self._recorder
             backend = self._backend
         if proc is not None:
-            if TAIL_DRAIN_MS > 0:
+            if not cancel and TAIL_DRAIN_MS > 0:
                 # Drain a short post-Stop audio tail asynchronously so toggle.sh stays ~2 ms
                 # while PipeWire/ALSA flushes any trailing samples after Stop is pressed.
                 def _delayed_stop() -> None:
@@ -805,7 +816,7 @@ class LiveSession:
         prev = self._segments[-1]
         elapsed_s = round(time.monotonic() - prev.started_monotonic, 1)
         prev.close_input()
-        nxt = S3Segment(len(self._segments), self._pool)
+        nxt = S3Segment(len(self._segments), self._pool, cancelled=self._cancelled)
         self._segments.append(nxt)
         log(
             f"Rolled live S3 stream from segment {prev.index} ({elapsed_s}s, "
@@ -826,9 +837,12 @@ class LiveSession:
             return None
         return preserve_failed_wav(self._wav_path)
 
-    def _archive_wav(self) -> None:
+    def _archive_wav(self, *, cancelled: bool = False) -> None:
         try:
-            archive_recording(self._wav_path, "rambler")
+            if cancelled:
+                archive_cancelled(self._wav_path, "rambler")
+            else:
+                archive_recording(self._wav_path, "rambler")
         except OSError as exc:
             log(f"WARNING: could not archive {self._wav_path} ({exc})")
 
@@ -848,6 +862,8 @@ class LiveSession:
                 if proc is None or proc.stdout is None:
                     break
                 data = proc.stdout.read(PCM_CHUNK_BYTES)
+                if self._cancelled.is_set():
+                    break
                 if data:
                     self._pcm_bytes += len(data)
                     if not self._first_pcm_event.is_set():
@@ -888,7 +904,12 @@ class LiveSession:
         finally:
             cur_seg.close_input()
             self._close_wav()
+            if self._cancelled.is_set():
+                self._archive_wav(cancelled=True)
+                log("Cancelled live Rambler recording")
 
+        if self._cancelled.is_set():
+            return
         if not self._wav_path.is_file() or self._wav_path.stat().st_size <= WAV_HEADER_BYTES:
             self._cleanup_wav()
             log("Rambler recorded no microphone audio")
@@ -898,6 +919,9 @@ class LiveSession:
         for seg in self._segments:
             seg.wait_done(timeout=120.0)
 
+        if self._cancelled.is_set():
+            self._archive_wav(cancelled=True)
+            return
         response_ready_ms = round(time.time() * 1000)
         stop_ms = self._stop_requested_ms
         rec_duration_ms = max(0, stop_ms - self._started_ms) if stop_ms >= 0 else -1
@@ -999,11 +1023,11 @@ class Daemon:
         with self._lock:
             if cmd == "status":
                 return "recording\n" if self._active is not None else "idle\n"
-            if cmd == "stop":
+            if cmd in ("stop", "cancel"):
                 if self._active is not None:
-                    self._active.stop()
+                    self._active.stop(cancel=cmd == "cancel")
                     self._active = None
-                    return "stopped\n"
+                    return "cancelled\n" if cmd == "cancel" else "stopped\n"
                 return "idle\n"
             if cmd == "toggle":
                 if self._active is not None:

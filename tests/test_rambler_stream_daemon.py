@@ -63,12 +63,55 @@ def _make_stub_segment():
     seg._ogg_q = queue.Queue()
     seg._ogg_backup = []
     seg._closed_input = threading.Event()
+    seg._cancelled = threading.Event()
     seg._encoder_done = threading.Event()
     seg._done = threading.Event()
     return seg
 
 
 class RamblerStreamDaemonTests(unittest.TestCase):
+    def test_cancel_archives_live_audio_without_delivery_or_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}), \
+                mock.patch.object(daemon_mod, "ACTIVE_DIR", Path(tmp)), \
+                mock.patch.object(daemon_mod, "ClientPool"), \
+                mock.patch.object(daemon_mod, "stop_proc") as stop, \
+                mock.patch.object(daemon_mod, "type_text") as paste, \
+                mock.patch.object(daemon_mod, "transcribe_via_whisper") as fallback, \
+                mock.patch.object(daemon_mod, "log"):
+            daemon = daemon_mod.Daemon()
+            session = daemon_mod.LiveSession(daemon._pool)
+            session._wav_path.write_bytes(b"audio" * 100)
+            recorder = session._recorder = mock.Mock()
+            segment = mock.Mock()
+            session._segments.append(segment)
+            daemon._active = session
+            self.assertEqual(daemon.handle_command("cancel"), "cancelled\n")
+            self.assertEqual(daemon.handle_command("cancel"), "idle\n")
+            stop.assert_called_once_with(recorder, "unknown")
+            session._pump_and_finalize()
+            self.assertFalse(session._wav_path.exists())
+            cancelled = Path(tmp) / "assistant-desktop-dictation" / "cancelled"
+            saved = cancelled / f"{session._wav_path.stem}-rambler.wav"
+            self.assertEqual(saved.read_bytes(), b"audio" * 100)
+            segment.close_input.assert_called_once()
+            segment.wait_done.assert_not_called()
+            paste.assert_not_called()
+            fallback.assert_not_called()
+
+    def test_cancelled_stream_skips_buffered_retry(self):
+        seg = _make_stub_segment()
+        seg._ogg_backup = [b"audio"]
+        seg.pcm_bytes = 16000
+        seg.max_rms = 1800
+        seg._encoder_done.set()
+        seg._cancelled.set()
+        seg._stream_chunks_once = mock.Mock(return_value="")
+        seg._run_s3_loop()
+        self.assertFalse(seg.used_buffered_retry)
+        seg._pool.reset.assert_not_called()
+        self.assertTrue(seg._done.is_set())
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required for Opus encoding")
     def test_handoff_encodes_a_wav_and_finishes_a_buffered_rambler_request(self):
         class Client:
@@ -200,6 +243,26 @@ class RamblerStreamDaemonTests(unittest.TestCase):
         self.assertTrue(seg.used_buffered_retry)
         self.assertEqual(seg.text, "recovered final sentence")
         self.assertIsNone(seg.error)
+
+    def test_cancelled_history_rotates_independently_and_ignores_empty_wavs(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+            root = Path(tmp)
+            completed = root / "recording-000.wav"
+            completed.write_bytes(b"completed" * 10)
+            saved = daemon_mod.archive_recording(completed, "whisper")
+            for i in range(21):
+                wav = root / f"recording-{i:03}.wav"
+                wav.write_bytes(bytes([i]) * 128)
+                daemon_mod.archive_cancelled(wav, "whisper" if i % 2 else "rambler")
+            empty = root / "recording-099.wav"
+            empty.write_bytes(bytes(44))
+            self.assertIsNone(daemon_mod.archive_cancelled(empty, "whisper"))
+            self.assertFalse(empty.exists())
+            cancelled = root / "assistant-desktop-dictation" / "cancelled"
+            self.assertEqual(len(list(cancelled.glob("*.wav"))), 20)
+            self.assertFalse((cancelled / "recording-000-rambler.wav").exists())
+            self.assertTrue((cancelled / "recording-001-whisper.wav").exists())
+            self.assertTrue(saved.exists())
 
     def test_rambler_and_whisper_share_a_bounded_history(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,5 +1,6 @@
 import fcntl
 import os
+import sys
 from pathlib import Path
 
 
@@ -26,3 +27,17 @@ def archive_recording(audio: Path, backend: str, history: Path | None = None) ->
         for path in recordings[HISTORY_LIMIT:]:
             path.unlink(missing_ok=True)
         return target
+
+
+def archive_cancelled(audio: Path, backend: str) -> Path | None:
+    if audio.stat().st_size <= WAV_HEADER_BYTES:
+        audio.unlink()
+        return None
+    audio.chmod(0o600)
+    return archive_recording(audio, backend, desktop_state_root() / "cancelled")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] != "--cancel-whisper":
+        raise SystemExit("Usage: recording_history.py --cancel-whisper AUDIO")
+    archive_cancelled(Path(sys.argv[2]), "whisper")
