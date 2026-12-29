@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 runtime_root="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/assistant-desktop-dictation"
@@ -14,6 +15,7 @@ if [[ "${1:-}" == "--background" ]]; then
 fi
 
 mkdir -p "$queue_dir" "$runtime_root"
+chmod 700 -- "$queue_dir"
 # Never retain the recorder lock, even when invoked by an older toggle process.
 exec 8>&-
 if [[ ! -p "$wakeup_fifo" ]]; then

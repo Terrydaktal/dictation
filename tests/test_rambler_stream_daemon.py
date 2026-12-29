@@ -185,7 +185,7 @@ class RamblerStreamDaemonTests(unittest.TestCase):
                 whisper.assert_not_called()
                 paste.assert_not_called()
             self.assertFalse(source.exists())
-            self.assertEqual((root / "failed" / source.name).read_bytes(), b"complete audio")
+            self.assertEqual((root / "failed/recording-001-rambler.wav").read_bytes(), b"complete audio")
 
     def test_extract_grpc_status_prefers_trailers_and_handles_bytes(self):
         status, msg = daemon_mod.extract_grpc_status(
@@ -269,6 +269,7 @@ class RamblerStreamDaemonTests(unittest.TestCase):
             root = Path(tmp)
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(root)}):
                 session = object.__new__(daemon_mod.LiveSession)
+                session._metadata = {}
                 for i in range(21):
                     wav = root / f"recording-{i:03}.wav"
                     wav.write_bytes(bytes([i]) * 128)

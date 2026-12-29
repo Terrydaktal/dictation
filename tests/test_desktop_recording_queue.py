@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import wave
 from pathlib import Path
 
 
@@ -180,6 +181,7 @@ class DesktopRecordingQueueTests(unittest.TestCase):
             stdout=self.output,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            umask=0o022,
         )
         self.processes.append(proc)
         return proc
@@ -266,6 +268,22 @@ class DesktopRecordingQueueTests(unittest.TestCase):
                 self.toggle()
                 self.assertTrue(audio.with_suffix(".json").exists())
                 self.assertFalse((self.runtime / "recorder.pid").exists())
+
+    def test_recording_and_metadata_are_private_even_while_offline(self):
+        self.queue.chmod(0o755)
+        audio = self.start_recording()
+        self.assertEqual(self.queue.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(audio.stat().st_mode & 0o777, 0o600)
+        self.toggle()
+        self.wait_for_retry()
+        self.assertEqual(audio.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(audio.with_suffix(".json").stat().st_mode & 0o777, 0o600)
+
+    def test_worker_recreates_private_queue(self):
+        self.queue.rmdir()
+        self.launch("queue-worker.sh")
+        self.wait_for((self.runtime / "worker-wakeup.fifo").exists)
+        self.assertEqual(self.queue.stat().st_mode & 0o777, 0o700)
 
     def test_offline_worker_does_not_inherit_recording_lock(self):
         audio = self.start_recording()
@@ -394,7 +412,7 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         log = self.queue.parent / "dictation.log"
         self.wait_for(lambda: "preserving it instead of overwriting" in log.read_text())
         self.assertGreater(audio.stat().st_size, 44)
-        self.assertEqual((self.runtime / "recorder-backend").read_text().strip(), "pipewire")
+        self.assertEqual((self.runtime / "recorder-backend").read_text().strip(), "pipewire-finalized")
         self.toggle()
         self.assertTrue(audio.exists())
         self.assertTrue(audio.with_suffix(".json").exists())
@@ -446,7 +464,7 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         (self.root / "server-ready").touch()
         (self.root / "refuse-paste").touch()
         self.launch("queue-worker.sh")
-        preserved = self.queue / "undelivered" / audio.name
+        preserved = self.queue.parent / "failed" / f"{audio.stem}-whisper.wav"
         self.wait_for(preserved.exists)
         self.assertFalse(audio.exists())
         self.assertEqual(self.lines("attempts"), [audio.name])
@@ -593,6 +611,39 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.launch("queue-worker.sh")
         self.wait_for(lambda: not second.exists())
         self.assertEqual(self.lines("served"), [first.name, second.name])
+
+    def test_orphaned_capture_is_repaired_without_upload(self):
+        audio = self.queue / "recording-001.wav"
+        samples = b"\x01\x02" * 800
+        with wave.open(str(audio), "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            stream.writeframes(samples)
+        with audio.open("r+b") as stream:
+            for offset in (4, 40):
+                stream.seek(offset)
+                stream.write(bytes(4))
+        (self.root / "server-ready").touch()
+        self.launch("queue-worker.sh")
+        target = self.queue.parent / "recovered" / "recording-001-whisper.wav"
+        self.wait_for(target.with_suffix(".json").exists)
+        self.assertEqual(self.lines("attempts"), [])
+        with wave.open(str(target)) as stream:
+            self.assertEqual(stream.readframes(800), samples)
+        info = json.loads(target.with_suffix(".json").read_text())
+        self.assertEqual(info["recording_duration_ms"], 50)
+        self.assertEqual(info["outcome"], "recovered")
+        self.assertTrue(info["header_repaired"])
+
+    def test_dead_recorder_is_not_submitted_on_stop(self):
+        (self.root / "server-ready").touch()
+        audio = self.start_recording()
+        pid = int((self.runtime / "recorder.pid").read_text())
+        os.kill(pid, signal.SIGKILL)
+        self.wait_for(lambda: not Path(f"/proc/{pid}").exists())
+        self.toggle()
+        target = self.queue.parent / "recovered" / f"{audio.stem}-whisper.wav"
+        self.wait_for(target.exists)
+        self.assertEqual(self.lines("attempts"), [])
 
     def test_worker_does_not_upload_current_recording(self):
         audio = self.add_completed("recording-001.wav")

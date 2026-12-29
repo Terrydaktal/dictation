@@ -14,7 +14,9 @@ import urllib.request
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from recording_history import WAV_HEADER_BYTES, archive_recording  # noqa: E402
+from recording_history import (  # noqa: E402
+    WAV_HEADER_BYTES, archive_recording, recover_interrupted, save_metadata, warn_low_space,
+)
 from whisper_auth import open_whisper  # noqa: E402
 
 
@@ -92,7 +94,7 @@ def recording_for_upload(audio_path: Path) -> bytes:
         return audio_path.read_bytes()
 
 
-def transcribe(audio_path: Path) -> tuple[str, dict[str, int], int]:
+def transcribe(audio_path: Path, *, details=None) -> tuple[str, dict[str, int], int]:
     metadata = read_recording_metadata(audio_path)
     worker_started_ms = round(time.time() * 1000)
     stop_requested_ms = metadata_integer(metadata, "stop_requested_at_ms")
@@ -137,6 +139,13 @@ def transcribe(audio_path: Path) -> tuple[str, dict[str, int], int]:
         raise RuntimeError(f"Whisper server returned HTTP {exc.code}") from exc
     elapsed_ms = round((time.monotonic() - started) * 1000)
     text = str(payload.get("text", "")).strip()
+    if details is not None:
+        details.update(metadata)
+        details.update({key: payload.get(key) for key in ("backend", "model", "original_text", "decoding")})
+        timings = payload.get("timings")
+        details.update(text=text, transcription_ms=(
+            timings.get("server_transcribe_ms", elapsed_ms) if isinstance(timings, dict) else elapsed_ms
+        ))
     timings = {
         "client_recording_duration_ms": metadata_integer(
             metadata, "recording_duration_ms"
@@ -283,14 +292,18 @@ class RecordingOutcome(IntEnum):
 
 
 def process_recording(audio_path: Path) -> RecordingOutcome:
+    details = {}
     try:
-        text, _timings, stop_requested_ms = transcribe(audio_path)
+        text, _timings, stop_requested_ms = transcribe(audio_path, details=details)
         if text:
             try:
                 type_ms, inserted, refusal_reason, paste_phases, paste_target = type_text(text)
             except Exception as exc:
                 report_delivery("failed", f"error={exc}")
                 raise
+            target = re.search(r"\bpaste_target_class=(\S+)", paste_target)
+            details.update(destination=target[1] if target else None,
+                           delivery="shortcut_sent" if inserted else "refused")
             delivery_details = format_delivery_timing(
                 _timings, stop_requested_ms, type_ms, paste_phases
             )
@@ -311,22 +324,30 @@ def process_recording(audio_path: Path) -> RecordingOutcome:
             if not inserted:
                 return RecordingOutcome.REFUSED
         else:
+            details["delivery"] = "empty"
             log("Whisper returned an empty transcription")
         return RecordingOutcome.COMPLETE
     except Exception as exc:
         log(f"Desktop dictation failed: {exc}", error=True)
+        if isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code in (400, 413, 415, 422):
+            details.update(read_recording_metadata(audio_path))
+            details.update(delivery="rejected", http_status=exc.__cause__.code)
+            return RecordingOutcome.REFUSED
         return RecordingOutcome.RETRY
+    finally:
+        if details and audio_path.parent.name == "queue" and audio_path.is_file():
+            try:
+                save_metadata(audio_path, details)
+            except OSError as exc:
+                log(f"Could not save transcription metadata: {exc}", error=True)
 
 
 def settle_recording(recording: Path, outcome: RecordingOutcome, queue_dir: Path) -> None:
     if outcome == RecordingOutcome.REFUSED:
-        undelivered = queue_dir / "undelivered"
-        undelivered.mkdir(mode=0o700, exist_ok=True)
-        target = recording.rename(undelivered / recording.name)
-        log(f"Paste refused; kept {target} for manual recovery")
+        target = archive_recording(recording, "whisper", queue_dir.parent / "failed")
+        log(f"Delivery failed; kept {target} for manual recovery")
     else:
         archive_recording(recording, "whisper", queue_dir.parent / "history")
-    recording.with_suffix(".json").unlink(missing_ok=True)
 
 
 def run_queue(queue_dir: Path, current_recording: Path, wakeup_fd: int) -> None:
@@ -350,7 +371,21 @@ def run_queue(queue_dir: Path, current_recording: Path, wakeup_fd: int) -> None:
             active_path = current_recording.read_text().strip()
         except FileNotFoundError:
             active_path = ""
-        recording = next((path for path in recordings if str(path) != active_path), None)
+        warn_low_space(queue_dir)
+        recording = None
+        for path in recordings:
+            if str(path) == active_path:
+                continue
+            # Stop publishes metadata before clearing current-audio-path. After
+            # a reboot the runtime marker vanishes, but an unfinished WAV remains.
+            if not path.with_suffix(".json").exists():
+                try:
+                    recover_interrupted(path, "whisper")
+                except OSError as exc:
+                    log(f"Could not recover {path}: {exc}", error=True)
+                continue
+            if recording is None:
+                recording = path
         if recording is None:
             wakeup.poll()
             retry_delay = initial_delay

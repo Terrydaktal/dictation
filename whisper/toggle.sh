@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 script_path="${BASH_SOURCE[0]}"
 if [[ "$script_path" != /* || -L "$script_path" ]]; then
@@ -34,6 +35,7 @@ esac
 if [[ ! -d "$queue_dir" || ! -d "$runtime_root" ]]; then
 	mkdir -p "$queue_dir" "$runtime_root"
 fi
+chmod 700 -- "$queue_dir"
 exec 9>"$toggle_lock"
 flock -x 9
 
@@ -180,6 +182,7 @@ fallback_to_direct_alsa_locked() {
 		return 1
 	fi
 	if (($(wav_bytes "$audio_file") > 44)); then
+		printf '%s\n' "pipewire-finalized" >"$recorder_backend_file"
 		log "WARNING: PipeWire flushed audio during shutdown; preserving it instead of overwriting with ALSA file=$audio_file"
 		return 1
 	fi
@@ -277,6 +280,7 @@ stop_recording() {
 	local handed_off=""
 	local stop_at_ms=0
 	local queued=false
+	local interrupted=false
 	stop_requested_ms="$(date '+%s%3N')"
 	exec 8>"$recorder_action_lock_file"
 	flock -x 8
@@ -300,7 +304,12 @@ stop_recording() {
 	if [[ "$destination" != cancelled ]] && ((recording_tail_ms > 0 && $(wav_bytes "$audio_file") > 44)); then
 		stop_at_ms=$((stop_requested_ms + recording_tail_ms))
 	fi
-	if ! stop_recorder "$pid" "$recorder_backend" "$stop_at_ms"; then
+	if [[ "$recorder_backend" == pipewire-finalized ]]; then
+		# The fallback monitor already stopped it and observed the final flush.
+		recorder_backend=pipewire
+	elif ! kill -0 "$pid" 2>/dev/null; then
+		interrupted=true
+	elif ! stop_recorder "$pid" "$recorder_backend" "$stop_at_ms"; then
 		log "ERROR: recorder has not exited; not queueing an unfinished WAV pid=$pid file=$audio_file"
 		exec 8>&-
 		return 1
@@ -318,6 +327,10 @@ stop_recording() {
 		fi
 		/usr/bin/rm -f -- "${audio_file%.wav}.json"
 		log "Cancelled recording backend=$recorder_backend file=$audio_file"
+	elif [[ "$interrupted" == true ]] && ((audio_bytes > 44)); then
+		# Leave the WAV unpublished (no JSON); the worker will repair and archive it.
+		log "WARNING: recorder exited before stop; recovering without upload file=$audio_file"
+		queued=true
 	elif ((audio_bytes > 44)); then
 		if [[ "$destination" == "rambler" ]]; then
 			handed_off="$rambler_pending_dir/${audio_file##*/}"
@@ -412,10 +425,7 @@ start_recording() {
 
 if [[ -f "$pid_file" && -f "$current_file" ]]; then
 	if [[ "$destination" == "rambler" ]]; then
-		(
-			umask 077
-			mkdir -p -- "$rambler_pending_dir"
-		)
+		mkdir -p -- "$rambler_pending_dir"
 	fi
 	stop_recording
 elif [[ "$destination" == "rambler" ]]; then

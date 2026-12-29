@@ -48,7 +48,10 @@ sys.path.insert(0, str(RAMBLER_DIR.parent))
 
 import httpx  # noqa: E402
 import s3  # noqa: E402
-from recording_history import WAV_HEADER_BYTES, archive_cancelled, archive_recording  # noqa: E402
+from recording_history import (  # noqa: E402
+    WAV_HEADER_BYTES, archive_cancelled, archive_recording, desktop_state_root,
+    recover_interrupted, warn_low_space,
+)
 from whisper_auth import open_whisper  # noqa: E402
 
 RUNTIME_ROOT = Path(
@@ -58,7 +61,7 @@ STATE_ROOT = Path(
     os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
 ) / "rambler-desktop-dictation"
 ACTIVE_DIR = STATE_ROOT / "active"
-FAILED_DIR = STATE_ROOT / "failed"
+FAILED_DIR = desktop_state_root() / "failed"
 SOCK_PATH = RUNTIME_ROOT / "control.sock"
 LOCK_PATH = RUNTIME_ROOT / "daemon.lock"
 PID_PATH = RUNTIME_ROOT / "daemon.pid"
@@ -197,11 +200,16 @@ def stop_proc(proc: subprocess.Popen | None, description: str) -> None:
                 pass
 
 
-def type_text(text: str) -> tuple[int, bool, str]:
+def type_text(text: str, *, metadata=None) -> tuple[int, bool, str]:
     started = time.monotonic()
     result = subprocess.run(
-        [str(TYPE_HELPER)], input=text, text=True, capture_output=True, check=False
+        [str(TYPE_HELPER)], input=text, text=True, capture_output=True, check=False,
+        env={**os.environ, "ASSISTANT_PASTE_TIMING": "1"},
     )
+    if metadata is not None:
+        target = re.search(r"\bpaste_target_class=(\S+)", result.stdout)
+        metadata.update(destination=target[1] if target else None,
+                        delivery="shortcut_sent" if result.returncode == 0 else "failed")
     elapsed_ms = round((time.monotonic() - started) * 1000)
     if result.returncode == 0:
         log(f"Rambler transcription typed with ydotool type_ms={elapsed_ms}")
@@ -219,7 +227,7 @@ def type_text(text: str) -> tuple[int, bool, str]:
     raise RuntimeError(details or f"Typing helper exited with status {result.returncode}")
 
 
-def transcribe_via_whisper(wav_path: Path) -> str:
+def transcribe_via_whisper(wav_path: Path, *, metadata=None) -> str:
     audio_data = wav_path.read_bytes()
     req = urllib.request.Request(
         WHISPER_SERVER_URL,
@@ -229,6 +237,8 @@ def transcribe_via_whisper(wav_path: Path) -> str:
     )
     with open_whisper(req, timeout=120) as resp:
         payload = json.load(resp)
+    if metadata is not None:
+        metadata.update({key: payload.get(key) for key in ("model", "backend", "original_text", "decoding")})
     return str(payload.get("text", "")).strip()
 
 
@@ -618,13 +628,9 @@ def transcribe_wav_file(wav_path: Path, pool: ClientPool) -> str:
     return " ".join(parts)
 
 
-def preserve_failed_wav(wav_path: Path) -> Path:
-    dest = FAILED_DIR / wav_path.name
+def preserve_failed_wav(wav_path: Path, metadata=None) -> Path:
     try:
-        FAILED_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if wav_path != dest:
-            shutil.move(str(wav_path), str(dest))
-        return dest
+        return archive_recording(wav_path, "rambler", FAILED_DIR, metadata=metadata)
     except OSError as exc:
         log(f"WARNING: could not preserve failed WAV {wav_path}: {exc}")
         return wav_path
@@ -633,18 +639,22 @@ def preserve_failed_wav(wav_path: Path) -> Path:
 def transcribe_handoff(wav_path: Path) -> int:
     STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     log(f"Starting Rambler transcription of completed recording file={wav_path}")
+    started = time.monotonic()
+    metadata = dict(model="beyond-a2a-recognizer", delivery="failed")
     try:
         text = transcribe_wav_file(wav_path, ClientPool())
+        metadata.update(original_text=text, text=text, transcription_ms=round((time.monotonic() - started)*1000),
+                        delivery="failed" if text else "empty")
         if text:
-            _, inserted, reason = type_text(text)
+            _, inserted, reason = type_text(text, metadata=metadata)
             if not inserted:
-                log(f"Rambler paste refused ({reason}); preserved audio at {preserve_failed_wav(wav_path)}")
+                log(f"Rambler paste refused ({reason}); preserved audio at {preserve_failed_wav(wav_path, metadata)}")
                 return 1
     except Exception as exc:  # noqa: BLE001
-        log(f"ERROR: Rambler handoff failed ({exc}); preserved audio at {preserve_failed_wav(wav_path)}")
+        log(f"ERROR: Rambler handoff failed ({exc}); preserved audio at {preserve_failed_wav(wav_path, metadata)}")
         return 1
     try:
-        archive_recording(wav_path, "rambler")
+        archive_recording(wav_path, "rambler", metadata=metadata)
     except OSError as exc:
         log(f"WARNING: could not archive {wav_path} ({exc})")
     log("Rambler handoff finished")
@@ -664,6 +674,8 @@ class LiveSession:
         self._pcm_bytes = 0
         self._first_pcm_event = threading.Event()
         self._started_ms = round(time.time() * 1000)
+        self._metadata = dict(recording_started_at_ms=self._started_ms,
+                              model="beyond-a2a-recognizer", delivery="failed")
         self._stop_requested_ms = -1
 
         ts_name = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
@@ -835,14 +847,14 @@ class LiveSession:
     def _preserve_failed_wav(self) -> Path | None:
         if not self._wav_path.exists():
             return None
-        return preserve_failed_wav(self._wav_path)
+        return preserve_failed_wav(self._wav_path, self._metadata)
 
     def _archive_wav(self, *, cancelled: bool = False) -> None:
         try:
             if cancelled:
                 archive_cancelled(self._wav_path, "rambler")
             else:
-                archive_recording(self._wav_path, "rambler")
+                archive_recording(self._wav_path, "rambler", metadata=self._metadata)
         except OSError as exc:
             log(f"WARNING: could not archive {self._wav_path} ({exc})")
 
@@ -853,6 +865,7 @@ class LiveSession:
             pass
 
     def _pump_and_finalize(self) -> None:
+        warn_low_space(ACTIVE_DIR)
         cur_seg = self._segments[-1]
         quiet_chunks = 0
         try:
@@ -910,6 +923,9 @@ class LiveSession:
 
         if self._cancelled.is_set():
             return
+        if not self._stop_event.is_set():
+            recover_interrupted(self._wav_path, "rambler")
+            return
         if not self._wav_path.is_file() or self._wav_path.stat().st_size <= WAV_HEADER_BYTES:
             self._cleanup_wav()
             log("Rambler recorded no microphone audio")
@@ -947,7 +963,7 @@ class LiveSession:
             if WHISPER_FALLBACK_ENABLED and self._pcm_bytes > 0 and self._wav_path.exists():
                 try:
                     w0 = time.monotonic()
-                    text = transcribe_via_whisper(self._wav_path)
+                    text = transcribe_via_whisper(self._wav_path, metadata=self._metadata)
                     used_whisper_fallback = True
                     log(
                         f"Recovered failed Rambler session via local Whisper fallback "
@@ -985,13 +1001,16 @@ class LiveSession:
             f"retry={used_retry} whisper_fallback={used_whisper_fallback}"
         )
 
+        self._metadata.setdefault("original_text", text)
+        self._metadata.update(text=text, transcription_ms=max(0, round(time.time()*1000) - stop_ms))
         if not text:
+            self._metadata["delivery"] = "empty"
             log("Rambler S3 returned an empty transcription")
             self._archive_wav()
             return
 
         try:
-            type_ms, inserted, refusal_reason = type_text(text)
+            type_ms, inserted, refusal_reason = type_text(text, metadata=self._metadata)
             total_ms = (
                 max(0, round(time.time() * 1000) - stop_ms) if stop_ms >= 0 else -1
             )
@@ -1055,6 +1074,12 @@ def main() -> int:
             return 0
         raise
 
+    # Only the lock owner may recover captures left by a previous daemon.
+    for orphan in sorted(ACTIVE_DIR.glob("recording-*.wav")):
+        try:
+            recover_interrupted(orphan, "rambler")
+        except OSError as exc:
+            log(f"WARNING: could not recover {orphan}: {exc}")
     PID_PATH.write_text(f"{os.getpid()}\n", encoding="utf-8")
     try:
         SOCK_PATH.unlink()

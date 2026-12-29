@@ -69,6 +69,33 @@ class DeliveryTimingFormatTests(unittest.TestCase):
 
 
 class DesktopDeliveryReportTests(unittest.TestCase):
+    def test_archived_transcript_is_private_and_keeps_original_and_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp) / "queue"
+            queue.mkdir()
+            audio = queue / "recording-001.wav"
+            audio.write_bytes(b"audio" * 20)
+            audio.with_suffix(".json").write_text('{"recording_duration_ms": 1200}')
+            response = dict(text="colour", original_text="color", model="large-v3",
+                            backend="faster-whisper", decoding={"beam_size": 2},
+                            timings={"server_transcribe_ms": 123})
+            with (
+                patch.object(transcribe_and_type, "open_whisper", return_value=io.BytesIO(json.dumps(response).encode())),
+                patch.object(transcribe_and_type, "type_text", return_value=(65, True, "", None, "paste_target_class=editor")),
+                patch.object(transcribe_and_type, "report_delivery"),
+                patch.object(transcribe_and_type, "log"),
+            ):
+                outcome = transcribe_and_type.process_recording(audio)
+                transcribe_and_type.settle_recording(audio, outcome, queue)
+            sidecar = queue.parent / "history" / "recording-001-whisper.json"
+            self.assertEqual(sidecar.stat().st_mode & 0o777, 0o600)
+            info = json.loads(sidecar.read_text())
+            for key in ("text", "original_text", "backend", "model", "decoding"):
+                self.assertEqual(info[key], response[key])
+            self.assertEqual(info["destination"], "editor")
+            self.assertEqual(info["transcription_ms"], 123)
+            self.assertEqual(info["recording_duration_ms"], 1200)
+
     def setUp(self):
         key = Path(self.enterContext(tempfile.TemporaryDirectory())) / "whisper.key"
         key.write_text("a" * 64 + "\n")
