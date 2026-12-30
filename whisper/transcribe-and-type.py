@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 from enum import IntEnum
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
 import re
 import select
+import socket
 import subprocess
 import sys
 import time
@@ -15,7 +17,7 @@ import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from recording_history import (  # noqa: E402
-    WAV_HEADER_BYTES, archive_recording, recover_interrupted, save_metadata, warn_low_space,
+    WAV_HEADER_BYTES, archive_recording, desktop_state_root, recover_interrupted, save_metadata, warn_low_space,
 )
 from whisper_auth import open_whisper  # noqa: E402
 
@@ -291,11 +293,80 @@ class RecordingOutcome(IntEnum):
     REFUSED = 3
 
 
-def process_recording(audio_path: Path) -> RecordingOutcome:
+def notify_retry(message: str) -> None:
+    log(message)
+    try:
+        subprocess.run(["notify-send", "--app-name=Dictation", "Dictation", message], timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def wait_for_shortcut_release() -> None:
+    # A short take can finish while Ctrl is still down. Never bypass the paste guard.
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    state = Path(os.environ.get("WAYLAND_MODIFIER_STATE_FILE", runtime / "wayland_modifier_state.env"))
+    deadline = time.monotonic() + 1.5
+    try:
+        while time.monotonic() < deadline and "CTRL=1" in state.read_text().splitlines():
+            time.sleep(0.02)
+    except OSError:
+        pass
+
+
+def retry_latest_cancelled() -> int:
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    whisper = runtime / "assistant-desktop-dictation"
+    rambler = runtime / "rambler-desktop-dictation"
+    for directory in (whisper, rambler):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    with (whisper / "retry-cancelled.lock").open("a") as retry:
+        try:
+            fcntl.flock(retry, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Same acquisition order as Rambler handoff. Never wait for a stop
+            # to finish and then unexpectedly submit the newly cancelled clip.
+            with (rambler / "toggle.lock").open("a") as r, (whisper / "toggle.lock").open("a") as w:
+                for lock in (r, w):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if (whisper / "current-audio-path").exists() or (whisper / "recorder.pid").exists():
+                    return 0
+                control = rambler / "control.sock"
+                if control.exists():
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(0.25)
+                        conn.connect(str(control))
+                        conn.sendall(b"status\n")
+                        with conn.makefile("rb") as reply:
+                            if reply.readline(32) != b"idle\n":
+                                return 0
+                cancelled = desktop_state_root() / "cancelled"
+                audio = max(cancelled.glob("recording-*.wav"), default=None)
+        except BlockingIOError:
+            return 0
+        except OSError as exc:
+            log(f"Cannot determine recorder state: {exc}", error=True)
+            notify_retry("Could not verify recorder status. Nothing sent.")
+            return 1
+
+        # Only the dedicated retry lock spans network and paste operations.
+        if audio is None:
+            notify_retry("No cancelled recordings to transcribe.")
+            return 0
+        outcome = process_recording(audio, manual_retry=True)
+        if outcome == RecordingOutcome.RETRY:
+            notify_retry("Retry failed. Check the transcription server. Recording kept.")
+        elif outcome == RecordingOutcome.REFUSED:
+            notify_retry("Transcription or paste refused. Recording kept.")
+        return int(outcome)
+
+
+def process_recording(audio_path: Path, *, manual_retry: bool = False) -> RecordingOutcome:
     details = {}
     try:
         text, _timings, stop_requested_ms = transcribe(audio_path, details=details)
         if text:
+            if manual_retry:
+                wait_for_shortcut_release()
             try:
                 type_ms, inserted, refusal_reason, paste_phases, paste_target = type_text(text)
             except Exception as exc:
@@ -326,6 +397,8 @@ def process_recording(audio_path: Path) -> RecordingOutcome:
         else:
             details["delivery"] = "empty"
             log("Whisper returned an empty transcription")
+            if manual_retry:
+                notify_retry("No speech detected in the cancelled recording.")
         return RecordingOutcome.COMPLETE
     except Exception as exc:
         log(f"Desktop dictation failed: {exc}", error=True)
@@ -426,12 +499,14 @@ def run_queue(queue_dir: Path, current_recording: Path, wakeup_fd: int) -> None:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--retry-cancelled"]:
+        return retry_latest_cancelled()
     if len(sys.argv) == 5 and sys.argv[1] == "--queue":
         run_queue(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]))
         return 0
     if len(sys.argv) == 2:
         return process_recording(Path(sys.argv[1]))
-    log(f"Usage: {Path(sys.argv[0]).name} AUDIO_FILE", error=True)
+    log(f"Usage: {Path(sys.argv[0]).name} AUDIO_FILE | --retry-cancelled", error=True)
     return 2
 
 

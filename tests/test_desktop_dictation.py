@@ -1,6 +1,8 @@
 import importlib.util
+import fcntl
 import io
 import json
+import os
 import tempfile
 import unittest
 import wave
@@ -18,6 +20,76 @@ transcribe_and_type = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(transcribe_and_type)
 import whisper_auth  # noqa: E402
+
+
+class RetryCancelledTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {
+            "XDG_STATE_HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
+            "WAYLAND_MODIFIER_STATE_FILE": str(self.root / "keys"),
+        }))
+        self.whisper = self.root / "assistant-desktop-dictation"
+        self.rambler = self.root / "rambler-desktop-dictation"
+        self.cancelled = self.whisper / "cancelled"
+        self.cancelled.mkdir(parents=True)
+        self.rambler.mkdir()
+        self.latest = self.cancelled / "recording-002-rambler.wav"
+        self.latest.write_bytes(b"B" * 100)
+        (self.cancelled / "recording-001-whisper.wav").write_bytes(b"A" * 100)
+        self.enterContext(patch.object(transcribe_and_type.sys, "argv", ["client", "--retry-cancelled"]))
+        self.send = self.enterContext(patch.object(transcribe_and_type, "transcribe", return_value=("Hi", {}, -1)))
+        self.paste = self.enterContext(patch.object(transcribe_and_type, "type_text", return_value=(65, True, "", None, "")))
+        self.notice = self.enterContext(patch.object(transcribe_and_type, "notify_retry"))
+        self.enterContext(patch.object(transcribe_and_type, "report_delivery"))
+        self.enterContext(patch.object(transcribe_and_type, "log"))
+
+    def test_retry_uses_newest_and_does_not_block_recorders_or_repeat(self):
+        def send(audio, **kwargs):
+            self.assertEqual(audio, self.latest)
+            for root in (self.whisper, self.rambler):
+                with (root / "toggle.lock").open("a") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(transcribe_and_type.main(), 0)
+            return "Hi", {}, -1
+
+        self.send.side_effect = send
+        (self.root / "keys").write_text("CTRL=1\n")
+        with patch.object(transcribe_and_type.time, "sleep", side_effect=lambda _: (self.root / "keys").write_text("CTRL=0\n")) as wait:
+            self.assertEqual(transcribe_and_type.main(), 0)
+        wait.assert_called_once()
+        self.send.assert_called_once()
+        self.paste.assert_called_once_with("Hi")
+        self.notice.assert_not_called()
+        self.assertEqual(self.latest.read_bytes(), b"B" * 100)
+        self.assertFalse((self.whisper / "queue").exists())
+
+    def test_ignores_capture_and_busy_toggle_locks(self):
+        marker = self.whisper / "current-audio-path"
+        marker.write_text("active.wav")
+        self.assertEqual(transcribe_and_type.main(), 0)
+        self.assertEqual(marker.read_text(), "active.wav")
+        marker.unlink()
+        for root in (self.whisper, self.rambler):
+            with (root / "toggle.lock").open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                self.assertEqual(transcribe_and_type.main(), 0)
+        self.send.assert_not_called()
+        self.paste.assert_not_called()
+        self.notice.assert_not_called()
+
+    def test_offline_retry_and_empty_history_notify_without_queueing(self):
+        self.send.side_effect = ConnectionRefusedError()
+        self.assertEqual(transcribe_and_type.main(), 1)
+        self.assertIn("server", self.notice.call_args.args[0])
+        self.assertTrue(self.latest.exists())
+        for path in self.cancelled.glob("*.wav"):
+            path.unlink()
+        self.assertEqual(transcribe_and_type.main(), 0)
+        self.assertIn("No cancelled", self.notice.call_args.args[0])
+        self.send.assert_called_once()
+        self.paste.assert_not_called()
+        self.assertFalse((self.whisper / "queue").exists())
 
 
 class DeliveryTimingFormatTests(unittest.TestCase):

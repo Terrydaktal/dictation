@@ -569,6 +569,23 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.assertNotIn(audio.name, self.lines("attempts"))
         self.assertFalse((self.runtime / "current-audio-path").exists())
 
+    def test_retry_only_queries_status_during_rambler_recording(self):
+        sock = self.runtime.parent / "rambler-desktop-dictation" / "control.sock"
+        sock.parent.mkdir()
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sock))
+            listener.listen()
+            listener.settimeout(2)
+            proc = self.launch("transcribe-and-type.py", "--retry-cancelled")
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(2)
+                self.assertEqual(conn.recv(256), b"status\n")
+                conn.sendall(b"recording\n")
+            self.assertEqual(proc.wait(timeout=2), 0)
+        self.assertEqual(self.lines("ready-cues"), [])
+        self.assertEqual(self.lines("recorder-commands"), [])
+
     def test_cancel_sends_only_cancel_to_a_running_daemon(self):
         sock = self.runtime.parent / "rambler-desktop-dictation" / "control.sock"
         sock.parent.mkdir()
