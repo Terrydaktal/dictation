@@ -569,6 +569,44 @@ class DesktopRecordingQueueTests(unittest.TestCase):
         self.assertNotIn(audio.name, self.lines("attempts"))
         self.assertFalse((self.runtime / "current-audio-path").exists())
 
+    def press_plus_with_rambler(self, *exchanges):
+        sock = self.runtime.parent / "rambler-desktop-dictation" / "control.sock"
+        sock.parent.mkdir()
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sock))
+            listener.listen()
+            listener.settimeout(2)
+            proc = self.launch("toggle.sh")
+            for command, response in exchanges:
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(2)
+                    self.assertEqual(conn.recv(256), (command + "\n").encode())
+                    conn.sendall((response + "\n").encode())
+            return proc.wait(timeout=2)
+
+    def test_plus_hands_off_live_rambler_without_starting_another_recorder(self):
+        self.assertEqual(self.press_plus_with_rambler(("stop-for-whisper", "handed-off")), 0)
+        self.assertFalse((self.runtime / "current-audio-path").exists())
+        self.assertEqual(self.lines("recorder-commands"), [])
+
+    def test_plus_still_starts_whisper_with_idle_rambler(self):
+        self.assertEqual(self.press_plus_with_rambler(("stop-for-whisper", "idle")), 0)
+        self.wait_for(lambda: self.lines("recorder-commands"))
+        self.assertTrue((self.runtime / "current-audio-path").exists())
+
+    def test_plus_still_starts_whisper_with_older_idle_daemon(self):
+        result = self.press_plus_with_rambler(("stop-for-whisper", "unknown"), ("status", "idle"))
+        self.assertEqual(result, 0)
+        self.wait_for(lambda: self.lines("recorder-commands"))
+        self.assertTrue((self.runtime / "current-audio-path").exists())
+
+    def test_plus_does_not_double_record_with_older_busy_daemon(self):
+        result = self.press_plus_with_rambler(("stop-for-whisper", "unknown"), ("status", "recording"))
+        self.assertNotEqual(result, 0)
+        self.assertFalse((self.runtime / "current-audio-path").exists())
+        self.assertEqual(self.lines("recorder-commands"), [])
+
     def test_retry_only_queries_status_during_rambler_recording(self):
         sock = self.runtime.parent / "rambler-desktop-dictation" / "control.sock"
         sock.parent.mkdir()

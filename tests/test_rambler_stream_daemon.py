@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import queue
@@ -70,6 +71,59 @@ def _make_stub_segment():
 
 
 class RamblerStreamDaemonTests(unittest.TestCase):
+    def test_whisper_handoff_queues_all_segments_and_final_buffer_only_once(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}), \
+                mock.patch.object(daemon_mod, "ACTIVE_DIR", Path(tmp) / "active"), \
+                mock.patch.object(daemon_mod, "FAILED_DIR", Path(tmp) / "failed"), \
+                mock.patch.object(daemon_mod, "ClientPool"), \
+                mock.patch.object(daemon_mod, "S3Segment") as segment, \
+                mock.patch.object(daemon_mod.LiveSession, "_launch_initial_recorder"), \
+                mock.patch.object(daemon_mod.threading, "Thread"), \
+                mock.patch.object(daemon_mod, "type_text") as paste, \
+                mock.patch.object(daemon_mod, "transcribe_via_whisper") as fallback, \
+                mock.patch.object(daemon_mod.subprocess, "run") as wake, \
+                mock.patch.object(daemon_mod, "log"):
+            now = daemon_mod.time.monotonic()
+            first = mock.Mock(index=0, started_monotonic=now - daemon_mod.SEGMENT_HARD_S, text="earlier result")
+            second = mock.Mock(index=1, started_monotonic=now)
+            segment.side_effect = [first, second]
+            daemon = daemon_mod.Daemon()
+            self.assertEqual(daemon.handle_command("toggle"), "started\n")
+            session = daemon._active
+            before = b"\x01\x02" * (daemon_mod.PCM_CHUNK_BYTES // 2)
+            after = b"\x03\x04" * (daemon_mod.PCM_CHUNK_BYTES // 2)
+            tail = b"\x05\x06" * 15
+            session._recorder = mock.Mock()
+            session._recorder.stdout.read.side_effect = [before, after, tail, b""]
+
+            def press_plus(_):
+                self.assertEqual(daemon.handle_command("stop-for-whisper"), "handed-off\n")
+                self.assertEqual(daemon.handle_command("stop-for-whisper"), "idle\n")
+
+            second.write_pcm.side_effect = press_plus
+            session._pump_and_finalize()
+            first.write_pcm.assert_called_once_with(before)
+            second.write_pcm.assert_called_once_with(after)
+            for call in segment.call_args_list:
+                self.assertTrue(call.kwargs["cancelled"].is_set())
+            first.wait_done.assert_not_called()
+            second.wait_done.assert_not_called()
+            paste.assert_not_called()
+            fallback.assert_not_called()
+            self.assertFalse(session._wav_path.exists())
+            queued, = (daemon_mod.desktop_state_root() / "queue").glob("recording-*.wav")
+            with wave.open(str(queued)) as wav:
+                self.assertEqual(wav.readframes(wav.getnframes()), before + after + tail)
+            self.assertEqual(queued.stat().st_mode & 0o777, 0o600)
+            meta = json.loads(queued.with_suffix(".json").read_text())
+            self.assertEqual(meta["recording_started_at_ms"], session._started_ms)
+            self.assertEqual(meta["stop_requested_at_ms"], session._stop_requested_ms)
+            self.assertEqual(meta["stop_finalize_ms"], meta["recording_ready_at_ms"] - session._stop_requested_ms)
+            wake.assert_called_once()
+            worker = DAEMON_PATH.parents[1] / "whisper/queue-worker.sh"
+            self.assertEqual(wake.call_args.args[0], [str(worker), "--background"])
+
     def test_cancel_archives_live_audio_without_delivery_or_fallback(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}), \

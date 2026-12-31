@@ -14,24 +14,8 @@ mkdir -p "$runtime_root" "$state_root"
 exec 9>"$toggle_lock"
 flock -x 9
 
-send_cmd() {
-	local cmd="$1"
-	if [[ ! -S "$sock_path" ]]; then
-		return 1
-	fi
-	if command -v socat >/dev/null 2>&1; then
-		printf '%s\n' "$cmd" | socat -t 2 -T 5 - "UNIX-CONNECT:$sock_path" 2>/dev/null
-		return $?
-	fi
-	python3 -c '
-import socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5.0)
-s.connect(sys.argv[1])
-s.sendall((sys.argv[2] + "\n").encode())
-sys.stdout.write(s.recv(256).decode("utf-8", errors="replace"))
-' "$sock_path" "$cmd" 2>/dev/null
-}
+# shellcheck source=rambler/control.sh
+source "$script_dir/control.sh"
 
 start_daemon() {
 	local venv_python="$desktop_dir/.venv/bin/python"
@@ -48,7 +32,7 @@ start_daemon() {
 	fi
 
 	for _ in {1..100}; do
-		if [[ -S "$sock_path" ]] && send_cmd status >/dev/null 2>&1; then
+		if rambler_command "$sock_path" status >/dev/null 2>&1; then
 			return 0
 		fi
 		sleep 0.02
@@ -62,7 +46,7 @@ if [[ "${1:-}" == --cancel ]]; then
 	"$desktop_dir/whisper/toggle.sh" --cancel
 	# Never start or toggle a daemon when cancelling an idle recording.
 	if [[ -S "$sock_path" ]]; then
-		case "$(send_cmd cancel)" in
+		case "$(rambler_command "$sock_path" cancel)" in
 		cancelled | idle) ;;
 		*) exit 1 ;;
 		esac
@@ -89,7 +73,7 @@ case "$status" in
 *) exit "$status" ;;
 esac
 
-if ! send_cmd toggle >/dev/null; then
+if ! rambler_command "$sock_path" toggle >/dev/null; then
 	start_daemon
-	send_cmd toggle >/dev/null
+	rambler_command "$sock_path" toggle >/dev/null
 fi

@@ -14,6 +14,8 @@ Mirrors Gboard's phone Rambler flow on the desktop, with unlimited-length safety
 - On STOP (2nd Numpad Minus): stops capture, flushes the active segment, waits
   for all segments in order, joins their transcripts, and pipes the result into
   the shared Wayland ydotool paste helper.
+- On Numpad Plus: discard the streaming results and queue the whole local WAV
+  for Whisper instead, including the normal post-stop tail.
 - Failure safety: if an S3 segment fails after buffered retry, the daemon
   optionally falls back to local Whisper (127.0.0.1:5001) and preserves the
   finalized WAV under ~/.local/state/rambler-desktop-dictation/failed/ if
@@ -38,6 +40,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Literal
 import urllib.request
 import wave
 
@@ -50,7 +53,7 @@ import httpx  # noqa: E402
 import s3  # noqa: E402
 from recording_history import (  # noqa: E402
     WAV_HEADER_BYTES, archive_cancelled, archive_recording, desktop_state_root,
-    recover_interrupted, warn_low_space,
+    recover_interrupted, save_metadata, warn_low_space,
 )
 from whisper_auth import open_whisper  # noqa: E402
 
@@ -667,7 +670,8 @@ class LiveSession:
     def __init__(self, pool: ClientPool) -> None:
         self._pool = pool
         self._stop_event = threading.Event()
-        self._cancelled = threading.Event()
+        self._cancel_stream = threading.Event()
+        self._destination = "rambler"
         self._proc_lock = threading.Lock()
         self._recorder: subprocess.Popen | None = None
         self._backend = "unknown"
@@ -692,7 +696,7 @@ class LiveSession:
         wf.setframerate(SAMPLE_RATE)
         self._wav_file = wf
 
-        first_seg = S3Segment(0, self._pool, cancelled=self._cancelled)
+        first_seg = S3Segment(0, self._pool, cancelled=self._cancel_stream)
         self._segments.append(first_seg)
         self._launch_initial_recorder()
         threading.Thread(target=self._pump_and_finalize, daemon=True).start()
@@ -800,18 +804,19 @@ class LiveSession:
         if not self._stop_event.is_set() and not self._first_pcm_event.is_set():
             self._launch_alsa_recorder()
 
-    def stop(self, *, cancel: bool = False) -> None:
+    def stop(self, *, destination: Literal["rambler", "whisper", "cancelled"] = "rambler") -> None:
         if self._stop_event.is_set():
             return
-        if cancel:
-            self._cancelled.set()
         self._stop_requested_ms = round(time.time() * 1000)
+        self._destination = destination
+        if destination != "rambler":
+            self._cancel_stream.set()
         self._stop_event.set()
         with self._proc_lock:
             proc = self._recorder
             backend = self._backend
         if proc is not None:
-            if not cancel and TAIL_DRAIN_MS > 0:
+            if destination != "cancelled" and TAIL_DRAIN_MS > 0:
                 # Drain a short post-Stop audio tail asynchronously so toggle.sh stays ~2 ms
                 # while PipeWire/ALSA flushes any trailing samples after Stop is pressed.
                 def _delayed_stop() -> None:
@@ -828,7 +833,7 @@ class LiveSession:
         prev = self._segments[-1]
         elapsed_s = round(time.monotonic() - prev.started_monotonic, 1)
         prev.close_input()
-        nxt = S3Segment(len(self._segments), self._pool, cancelled=self._cancelled)
+        nxt = S3Segment(len(self._segments), self._pool, cancelled=self._cancel_stream)
         self._segments.append(nxt)
         log(
             f"Rolled live S3 stream from segment {prev.index} ({elapsed_s}s, "
@@ -864,6 +869,41 @@ class LiveSession:
         except OSError:
             pass
 
+    def _queue_for_whisper(self) -> None:
+        root = desktop_state_root()
+        target = root / "queue" / self._wav_path.name
+        try:
+            with wave.open(str(self._wav_path), "rb") as wav:
+                if wav.getnframes() * wav.getsampwidth() != self._pcm_bytes:
+                    raise OSError("incomplete local PCM recording")
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._wav_path.chmod(0o600)
+            ready_ms = round(time.time() * 1000)
+            # The worker treats WAVs without a sidecar as interrupted captures.
+            # Publish the closed WAV last, even if a worker is already running.
+            save_metadata(target, {
+                "recording_started_at_ms": self._started_ms,
+                "stop_requested_at_ms": self._stop_requested_ms,
+                "recording_ready_at_ms": ready_ms,
+                "recording_duration_ms": max(0, self._stop_requested_ms - self._started_ms),
+                "stop_finalize_ms": max(0, ready_ms - self._stop_requested_ms),
+            })
+            self._wav_path.rename(target)
+        except (OSError, wave.Error, EOFError) as exc:
+            saved = self._preserve_failed_wav()
+            log(f"ERROR: Whisper handoff failed ({exc}); preserved audio at {saved}")
+            return
+
+        log(f"Queued full Rambler recording for Whisper file={target}")
+        try:
+            with (root / "dictation.log").open("a") as worker_log:
+                subprocess.run(
+                    [str(RAMBLER_DIR.parent / "whisper/queue-worker.sh"), "--background"],
+                    stdin=subprocess.DEVNULL, stdout=worker_log, stderr=subprocess.STDOUT, check=True,
+                )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            log(f"ERROR: could not wake Whisper worker ({exc}); audio remains queued at {target}")
+
     def _pump_and_finalize(self) -> None:
         warn_low_space(ACTIVE_DIR)
         cur_seg = self._segments[-1]
@@ -875,7 +915,7 @@ class LiveSession:
                 if proc is None or proc.stdout is None:
                     break
                 data = proc.stdout.read(PCM_CHUNK_BYTES)
-                if self._cancelled.is_set():
+                if self._destination == "cancelled":
                     break
                 if data:
                     self._pcm_bytes += len(data)
@@ -887,6 +927,9 @@ class LiveSession:
                         except Exception:  # noqa: BLE001
                             pass
 
+                    # On handoff the tail belongs in the full WAV, not in Rambler.
+                    if self._cancel_stream.is_set():
+                        continue
                     cur_seg.write_pcm(data)
 
                     seg_age_s = time.monotonic() - cur_seg.started_monotonic
@@ -917,11 +960,11 @@ class LiveSession:
         finally:
             cur_seg.close_input()
             self._close_wav()
-            if self._cancelled.is_set():
+            if self._destination == "cancelled":
                 self._archive_wav(cancelled=True)
                 log("Cancelled live Rambler recording")
 
-        if self._cancelled.is_set():
+        if self._destination == "cancelled":
             return
         if not self._stop_event.is_set():
             recover_interrupted(self._wav_path, "rambler")
@@ -930,14 +973,14 @@ class LiveSession:
             self._cleanup_wav()
             log("Rambler recorded no microphone audio")
             return
+        if self._destination == "whisper":
+            self._queue_for_whisper()
+            return
 
         # Wait for all segments (earlier segments usually already finished while speaking)
         for seg in self._segments:
             seg.wait_done(timeout=120.0)
 
-        if self._cancelled.is_set():
-            self._archive_wav(cancelled=True)
-            return
         response_ready_ms = round(time.time() * 1000)
         stop_ms = self._stop_requested_ms
         rec_duration_ms = max(0, stop_ms - self._started_ms) if stop_ms >= 0 else -1
@@ -1042,21 +1085,25 @@ class Daemon:
         with self._lock:
             if cmd == "status":
                 return "recording\n" if self._active is not None else "idle\n"
-            if cmd in ("stop", "cancel"):
-                if self._active is not None:
-                    self._active.stop(cancel=cmd == "cancel")
-                    self._active = None
-                    return "cancelled\n" if cmd == "cancel" else "stopped\n"
-                return "idle\n"
-            if cmd == "toggle":
-                if self._active is not None:
+            if cmd in ("stop", "cancel", "stop-for-whisper", "toggle"):
+                if self._active is None:
+                    if cmd != "toggle":
+                        return "idle\n"
+                    session = LiveSession(self._pool)
+                    session.start()
+                    self._active = session
+                    return "started\n"
+                if cmd == "stop-for-whisper":
+                    self._active.stop(destination="whisper")
+                    reply = "handed-off\n"
+                elif cmd == "cancel":
+                    self._active.stop(destination="cancelled")
+                    reply = "cancelled\n"
+                else:
                     self._active.stop()
-                    self._active = None
-                    return "stopped\n"
-                session = LiveSession(self._pool)
-                session.start()
-                self._active = session
-                return "started\n"
+                    reply = "stopped\n"
+                self._active = None
+                return reply
             return "unknown\n"
 
 

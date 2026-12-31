@@ -8,6 +8,7 @@ if [[ "$script_path" != /* || -L "$script_path" ]]; then
 fi
 script_dir="${script_path%/*}"
 runtime_root="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/assistant-desktop-dictation"
+rambler_runtime="${runtime_root%/*}/rambler-desktop-dictation"
 state_root="${XDG_STATE_HOME:-$HOME/.local/state}/assistant-desktop-dictation"
 queue_dir="$state_root/queue"
 rambler_pending_dir="${XDG_STATE_HOME:-$HOME/.local/state}/rambler-desktop-dictation/pending"
@@ -32,12 +33,19 @@ case "${1:-}" in
 *) exit 2 ;;
 esac
 
-if [[ ! -d "$queue_dir" || ! -d "$runtime_root" ]]; then
-	mkdir -p "$queue_dir" "$runtime_root"
+if [[ ! -d "$queue_dir" || ! -d "$runtime_root" || ! -d "$rambler_runtime" ]]; then
+	mkdir -p "$queue_dir" "$runtime_root" "$rambler_runtime"
 fi
 chmod 700 -- "$queue_dir"
+# Minus and Cancel already hold the Rambler lock. Plus must acquire it
+# first too, so it cannot race a minus press that is starting the daemon.
+if [[ "$destination" == whisper ]]; then
+	exec 8>"$rambler_runtime/toggle.lock"
+	flock -x 8
+fi
 exec 9>"$toggle_lock"
 flock -x 9
+exec 8>&-
 
 log() {
 	local now="$EPOCHREALTIME"
@@ -433,6 +441,32 @@ elif [[ "$destination" == "rambler" ]]; then
 elif [[ "$destination" == cancelled ]]; then
 	exit 0
 else
+	if [[ -S "$rambler_runtime/control.sock" ]]; then
+		# shellcheck source=rambler/control.sh
+		source "$script_dir/../rambler/control.sh"
+		if reply="$(rambler_command "$rambler_runtime/control.sock" stop-for-whisper)"; then
+			case "$reply" in
+			handed-off) exit 0 ;;
+			idle) ;;
+			unknown)
+				# A daemon started before the handoff update still understands status.
+				if [[ "$(rambler_command "$rambler_runtime/control.sock" status)" != idle ]]; then
+					log "ERROR: old Rambler daemon is busy; finish that recording with minus"
+					exit 1
+				fi
+				;;
+			*)
+				log "ERROR: unexpected Rambler handoff reply: $reply"
+				exit 1
+				;;
+			esac
+		elif ! flock -n "$rambler_runtime/daemon.lock" true; then
+			# A dead daemon may leave its socket behind. Never open a second
+			# microphone if the daemon is still running but didn't answer.
+			log "ERROR: no reply from Rambler during Whisper handoff"
+			exit 1
+		fi
+	fi
 	if [[ -e "$pid_file" || -e "$current_file" || -e "$recording_started_file" ||
 		-e "$recorder_backend_file" || -e "$recorder_health_pid_file" ]]; then
 		/usr/bin/rm -f "$pid_file" "$current_file" "$recording_started_file" \
